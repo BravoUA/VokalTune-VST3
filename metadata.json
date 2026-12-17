@@ -1,0 +1,6 @@
+{
+  "name": "VokalTune VST3 — Автотюн та REAPER Студія",
+  "description": "Низькозатримний вокальний автотюн з підтримкою VST3 для REAPER, корекцією пітчу й форманти, інтеграцією мастеринг-плагінів, хмарними оновленнями та експортом у MIDI.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": []
+}

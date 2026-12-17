@@ -1,0 +1,64 @@
+name: Build VokalTune VST3 / ARA2
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -A x64 -DVOKALTUNE_BUILD_STANDALONE=OFF
+      - name: Build VST3/ARA2 & DSP Test
+        run: cmake --build build --config Release --target VokalTune_VST3 vokaltune_dsp_test --parallel
+      - name: Run DSP Test
+        run: .\build\Release\vokaltune_dsp_test.exe
+      - name: Upload Windows VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: VokalTune-Windows-x64-VST3-ARA2
+          path: build/VokalTune_artefacts/Release/VST3
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DVOKALTUNE_BUILD_STANDALONE=OFF
+      - name: Build VST3/AU/ARA2 & DSP Test
+        run: cmake --build build --config Release --target VokalTune_VST3 VokalTune_AU vokaltune_dsp_test --parallel
+      - name: Run DSP Test
+        run: ./build/Release/vokaltune_dsp_test
+      - name: Upload macOS VST3 & AU
+        uses: actions/upload-artifact@v4
+        with:
+          name: VokalTune-macOS-Universal-VST3-AU-ARA2
+          path: |
+            build/VokalTune_artefacts/Release/VST3
+            build/VokalTune_artefacts/Release/AU
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install JUCE Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgtk-3-dev libglu1-mesa-dev
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DVOKALTUNE_BUILD_STANDALONE=OFF
+      - name: Build VST3/ARA2 & DSP Test
+        run: cmake --build build --target VokalTune_VST3 vokaltune_dsp_test --parallel
+      - name: Run DSP Test
+        run: ./build/vokaltune_dsp_test
+      - name: Upload Linux VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: VokalTune-Linux-x64-VST3-ARA2
+          path: build/VokalTune_artefacts/Release/VST3
+          if-no-files-found: error

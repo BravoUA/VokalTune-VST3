@@ -1,0 +1,133 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --vt-canvas: #eae7e1;
+  --vt-surface: #f2f0eb;
+  --vt-panel: #e3dfd7;
+  --vt-faceplate-top: #dcd8cf;
+  --vt-faceplate-bot: #d1cdc2;
+  --vt-border: #c2bdb2;
+  --vt-border-strong: #aba599;
+  --vt-text: #242826;
+  --vt-text-muted: #565c59;
+  --vt-accent: #4e6e64;
+  --vt-accent-hover: #3f5b52;
+  --vt-accent-text: #3b584f;
+  --vt-accent-soft: #e3ebe8;
+  --vt-warm: #8f6d46;
+  --vt-warm-soft: #efe8dd;
+  --vt-danger: #9e5650;
+  --vt-danger-soft: #f1e3e1;
+}
+
+.dark {
+  --vt-canvas: #161918;
+  --vt-surface: #1d2120;
+  --vt-panel: #232826;
+  --vt-faceplate-top: #262c2a;
+  --vt-faceplate-bot: #1e2321;
+  --vt-border: #333a37;
+  --vt-border-strong: #454e4a;
+  --vt-text: #e4e7e5;
+  --vt-text-muted: #98a19c;
+  --vt-accent: #84a89b;
+  --vt-accent-hover: #96b7ab;
+  --vt-accent-text: #9ebfaf;
+  --vt-accent-soft: rgba(132, 168, 155, 0.14);
+  --vt-warm: #c5a37a;
+  --vt-warm-soft: rgba(197, 163, 122, 0.14);
+  --vt-danger: #c37c75;
+  --vt-danger-soft: rgba(195, 124, 117, 0.14);
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--vt-canvas);
+    color: var(--vt-text);
+  }
+
+  /* Precision studio range sliders — calm sage accent */
+  input[type="range"].studio-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 9999px;
+    background: #c2bdb2;
+    outline: none;
+  }
+
+  .dark input[type="range"].studio-slider {
+    background: #333a37;
+  }
+
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #4e6e64;
+    border: 2px solid #f4f2ec;
+    cursor: pointer;
+    transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
+  }
+
+  .dark input[type="range"].studio-slider::-webkit-slider-thumb {
+    background: #84a89b;
+    border: 2px solid #161918;
+  }
+
+  input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.12);
+    background: #3f5b52;
+  }
+
+  .dark input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+    background: #96b7ab;
+  }
+
+  input[type="range"].studio-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #4e6e64;
+    border: 2px solid #f4f2ec;
+    cursor: pointer;
+  }
+
+  .dark input[type="range"].studio-slider::-moz-range-thumb {
+    background: #84a89b;
+    border: 2px solid #161918;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle horizontal scrollbar for piano & waveform */
+.studio-scroll::-webkit-scrollbar {
+  height: 7px;
+  width: 7px;
+}
+
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(95, 102, 98, 0.35);
+  border-radius: 4px;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(95, 102, 98, 0.55);
+}
