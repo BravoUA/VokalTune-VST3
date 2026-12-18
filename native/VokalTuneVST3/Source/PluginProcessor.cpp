@@ -6,6 +6,7 @@ namespace {
 struct FactoryPresetDef {
     const char* name;
     float retuneMs;
+    float transitionMs;
     float flexPct;
     float humanizePct;
     float vibratoPct;
@@ -14,11 +15,12 @@ struct FactoryPresetDef {
 };
 
 constexpr FactoryPresetDef kFactoryPresets[] = {
-    {"Modern Pop (Balanced)", 18.0f, 30.0f, 25.0f, 0.0f, 100.0f, false},
-    {"Classic Hard (0 ms)", 0.0f, 0.0f, 0.0f, -85.0f, 100.0f, false},
-    {"Transparent (Natural)", 55.0f, 65.0f, 60.0f, 0.0f, 92.0f, false},
-    {"R&B / Soul (+Vibrato)", 14.0f, 45.0f, 35.0f, 45.0f, 100.0f, false},
-    {"Acapella (Chromatic)", 16.0f, 35.0f, 20.0f, -25.0f, 100.0f, true}
+    {"Modern Pop (Balanced)", 18.0f, 40.0f, 30.0f, 25.0f, 0.0f, 100.0f, false},
+    {"Smooth Modern (0.1/136)", 0.1f, 136.2f, 0.0f, 0.0f, 0.0f, 100.0f, false},
+    {"Classic Hard (0.1 ms)", 0.1f, 0.1f, 0.0f, 0.0f, -85.0f, 100.0f, false},
+    {"Transparent (Natural)", 55.0f, 95.0f, 65.0f, 60.0f, 0.0f, 92.0f, false},
+    {"R&B / Soul (+Vibrato)", 14.0f, 65.0f, 45.0f, 35.0f, 45.0f, 100.0f, false},
+    {"Acapella (Chromatic)", 16.0f, 45.0f, 35.0f, 20.0f, -25.0f, 100.0f, true}
 };
 
 void setParamDenorm(juce::AudioProcessorValueTreeState& apvts, const char* id, float value) {
@@ -27,13 +29,67 @@ void setParamDenorm(juce::AudioProcessorValueTreeState& apvts, const char* id, f
     }
 }
 
+const char* const kListenedParamIds[] = {
+    vokaltune::params::kBypass,
+    vokaltune::params::kInputType,
+    vokaltune::params::kRootNote,
+    vokaltune::params::kScaleIndex,
+    vokaltune::params::kCorrectionEnabled,
+    vokaltune::params::kCorrectionPercent,
+    vokaltune::params::kRetuneSpeed,
+    vokaltune::params::kNoteTransition,
+    vokaltune::params::kToleranceCents,
+    vokaltune::params::kToleranceTime,
+    vokaltune::params::kLinkSpeedTransition,
+    vokaltune::params::kFlexTune,
+    vokaltune::params::kHumanize,
+    vokaltune::params::kVibratoEnabled,
+    vokaltune::params::kVibratoControl,
+    vokaltune::params::kVibratoRate,
+    vokaltune::params::kVibratoOnset,
+    vokaltune::params::kFormantPreserve,
+    vokaltune::params::kFormantShift,
+    vokaltune::params::kTranspose,
+    vokaltune::params::kReferenceHz,
+    vokaltune::params::kInputGate,
+    vokaltune::params::kDryWetMix,
+    vokaltune::params::kOutputGain,
+    vokaltune::params::kSibilantGuard,
+    vokaltune::params::kMidiTarget,
+    vokaltune::params::kHarmonyEnabled,
+    vokaltune::params::kHarmonyMix,
+    vokaltune::params::kHarmonyDegree1,
+    vokaltune::params::kHarmonyDegree2,
+    vokaltune::params::kQualityMode
+};
+
 } // namespace
 
 VokalTuneAudioProcessor::VokalTuneAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "VOKALTUNE_STATE", vokaltune::params::createLayout()) {}
+      apvts(*this, nullptr, "VOKALTUNE_STATE", vokaltune::params::createLayout()) {
+    for (const char* id : kListenedParamIds) {
+        apvts.addParameterListener(id, this);
+    }
+    for (int pc = 0; pc < 12; ++pc) {
+        apvts.addParameterListener(vokaltune::params::noteParamId(pc), this);
+    }
+}
+
+VokalTuneAudioProcessor::~VokalTuneAudioProcessor() {
+    for (const char* id : kListenedParamIds) {
+        apvts.removeParameterListener(id, this);
+    }
+    for (int pc = 0; pc < 12; ++pc) {
+        apvts.removeParameterListener(vokaltune::params::noteParamId(pc), this);
+    }
+}
+
+void VokalTuneAudioProcessor::parameterChanged(const juce::String&, float) {
+    syncParametersToAra();
+}
 
 void VokalTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     realtimeEngine_.prepare(sampleRate, juce::jmax(1, getTotalNumOutputChannels()));
@@ -168,9 +224,15 @@ void VokalTuneAudioProcessor::applyFactoryPreset(int index) {
     const int safe = juce::jlimit(0, getNumPrograms() - 1, index);
     currentProgram_ = safe;
     const auto& p = kFactoryPresets[safe];
+    setParamDenorm(apvts, vokaltune::params::kCorrectionEnabled, 1.0f);
+    setParamDenorm(apvts, vokaltune::params::kCorrectionPercent, 100.0f);
     setParamDenorm(apvts, vokaltune::params::kRetuneSpeed, p.retuneMs);
+    setParamDenorm(apvts, vokaltune::params::kNoteTransition, p.transitionMs);
+    setParamDenorm(apvts, vokaltune::params::kToleranceCents, 0.0f);
+    setParamDenorm(apvts, vokaltune::params::kToleranceTime, 0.0f);
     setParamDenorm(apvts, vokaltune::params::kFlexTune, p.flexPct);
     setParamDenorm(apvts, vokaltune::params::kHumanize, p.humanizePct);
+    setParamDenorm(apvts, vokaltune::params::kVibratoEnabled, 1.0f);
     setParamDenorm(apvts, vokaltune::params::kVibratoControl, p.vibratoPct);
     setParamDenorm(apvts, vokaltune::params::kDryWetMix, p.mixPct);
     setParamDenorm(apvts, vokaltune::params::kFormantPreserve, 1.0f);

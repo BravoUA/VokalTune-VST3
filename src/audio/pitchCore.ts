@@ -791,8 +791,14 @@ export interface TrackerSettings {
   referencePitchHz: number;
   noteBitmask: number;
   retuneSpeedMs: number;
+  noteTransitionMs?: number;
+  toleranceCents?: number;
+  toleranceTimeMs?: number;
+  correctionEnabled?: boolean;
+  correctionPercent?: number;
   humanizePercent: number;
   flexTunePercent: number;
+  vibratoEnabled?: boolean;
   vibratoControlPercent: number;
   vibratoRateHz: number;
   vibratoOnsetMs: number;
@@ -815,12 +821,16 @@ export interface TrackerStepResult {
  * Stateful pitch-correction controller shared by offline rendering and the AudioWorklet.
  * Smooths shiftSemis directly (never absolute MIDI) so melodic leaps (e.g. C4 -> E4)
  * with slow Retune Speed never drag an in-tune target note back toward the previous note.
+ * Supports independent note-attack SPEED, inter-note glissando NOTE TRANSITION,
+ * TOLERANCE (CENTS / TIME), CORRECTION ON/% and VIBRATO ON/0-200%.
  */
 export class PitchCorrectionTracker {
   private readonly sampleRate: number;
   private lockedMidi: number | null = null;
   private candidateMidi: number | null = null;
   private candidateStreak = 0;
+  private candidateHoldSec = 0;
+  private transitionTimerSec = 0;
   private noteHoldSec = 0;
   private slowMidi = 0;
   private currentShiftSemis = 0;
@@ -839,6 +849,8 @@ export class PitchCorrectionTracker {
     this.lockedMidi = null;
     this.candidateMidi = null;
     this.candidateStreak = 0;
+    this.candidateHoldSec = 0;
+    this.transitionTimerSec = 0;
     this.noteHoldSec = 0;
     this.slowMidi = 0;
     this.currentShiftSemis = 0;
@@ -878,6 +890,8 @@ export class PitchCorrectionTracker {
       this.lockedMidi = null;
       this.candidateMidi = null;
       this.candidateStreak = 0;
+      this.candidateHoldSec = 0;
+      this.transitionTimerSec = 0;
       this.noteHoldSec = 0;
       this.slowMidi = 0;
       this.hangoverFrames = 0;
@@ -903,38 +917,47 @@ export class PitchCorrectionTracker {
     this.lastMidiFloat = detectedMidi;
 
     const qMidi = snapMidiToBitmask(detectedMidi, settings.noteBitmask);
+    const tolCents = Math.max(0, settings.toleranceCents ?? 0);
+    const tolTimeSec = Math.max(0, (settings.toleranceTimeMs ?? 0) * 0.001);
+    const speedMs = clamp(settings.retuneSpeedMs, 0, 800);
+    const transMs = clamp(settings.noteTransitionMs ?? settings.retuneSpeedMs, 0, 800);
 
     if (this.lockedMidi === null) {
       this.lockedMidi = qMidi;
       this.candidateMidi = null;
       this.candidateStreak = 0;
+      this.candidateHoldSec = 0;
+      this.transitionTimerSec = 0;
       this.noteHoldSec = 0;
       this.slowMidi = detectedMidi;
       this.currentShiftSemis *= 0.25;
     } else if (qMidi !== this.lockedMidi) {
-      const distFromLocked = Math.abs(detectedMidi - this.lockedMidi);
+      const distCents = Math.abs(detectedMidi - this.lockedMidi) * 100;
       if (qMidi === this.candidateMidi) {
         this.candidateStreak++;
+        this.candidateHoldSec += dtSec;
       } else {
         this.candidateMidi = qMidi;
         this.candidateStreak = 1;
+        this.candidateHoldSec = dtSec;
       }
-      if ((distFromLocked > 0.62 && this.candidateStreak >= 2) || distFromLocked > 1.15) {
-        const newDiff = qMidi - detectedMidi;
+      const centsPass = tolCents <= 0 || distCents >= tolCents || distCents > 150;
+      const timePass = tolTimeSec <= 0 || this.candidateHoldSec >= tolTimeSec;
+      if (centsPass && timePass) {
         this.lockedMidi = qMidi;
         this.candidateMidi = null;
         this.candidateStreak = 0;
+        this.candidateHoldSec = 0;
         this.noteHoldSec = 0;
         this.slowMidi = detectedMidi;
-        if (settings.retuneSpeedMs > 10 && this.currentShiftSemis * newDiff <= 0) {
-          this.currentShiftSemis *= 0.3;
-        }
+        this.transitionTimerSec = Math.max(0, transMs * 0.001);
       } else {
         this.noteHoldSec += dtSec;
       }
     } else {
       this.candidateMidi = null;
       this.candidateStreak = 0;
+      this.candidateHoldSec = 0;
       this.noteHoldSec += dtSec;
     }
 
@@ -945,9 +968,12 @@ export class PitchCorrectionTracker {
     const diffSemis = targetMidi - detectedMidi;
     const centError = -diffSemis * 100;
 
+    const corrEnabled = settings.correctionEnabled !== false;
+    const corrScale = corrEnabled ? clamp((settings.correctionPercent ?? 100) * 0.01, 0, 1) : 0;
+
     // Continuous Flex-Tune (smoothstep curve — no discontinuous cliff at 25 cents)
     const flex = clamp(settings.flexTunePercent * 0.01, 0, 1);
-    let correctionStrength = 1;
+    let correctionStrength = corrScale;
     if (flex > 0.005) {
       const normDev = clamp(Math.abs(diffSemis) / 0.5, 0, 1);
       const ss = normDev * normDev * (3 - 2 * normDev);
@@ -962,14 +988,16 @@ export class PitchCorrectionTracker {
     }
 
     let targetShiftSemis = diffSemis * correctionStrength;
-    const vibPct = settings.vibratoControlPercent || 0;
+    const vibEnabled = settings.vibratoEnabled !== false;
+    const vibPct = vibEnabled ? (settings.vibratoControlPercent || 0) : 0;
     let vibOffset = 0;
 
-    if (vibPct < -0.5) {
+    if (corrEnabled && vibPct < -0.5) {
       // Suppress natural vibrato by pulling toward note center & tightening retune speed
       const suppress = clamp(-vibPct * 0.01, 0, 1);
-      targetShiftSemis += (diffSemis - targetShiftSemis) * suppress * 0.85;
-    } else if (vibPct > 0.5) {
+      const fullDiff = diffSemis * corrScale;
+      targetShiftSemis += (fullDiff - targetShiftSemis) * suppress * 0.85;
+    } else if (corrEnabled && vibPct > 0.5) {
       const addAmt = clamp(vibPct * 0.01, 0, 1);
       const onsetMs = Math.max(0, settings.vibratoOnsetMs ?? 180);
       const onsetGain =
@@ -982,13 +1010,22 @@ export class PitchCorrectionTracker {
       vibOffset = Math.sin(this.vibratoPhase) * (addAmt * 0.45) * onsetGain;
     }
 
-    if (settings.retuneSpeedMs <= 0.5 && vibPct >= 0) {
+    const inTrans = this.transitionTimerSec > 0;
+    const activeMs = inTrans ? transMs : speedMs;
+    if (inTrans) {
+      this.transitionTimerSec = Math.max(0, this.transitionTimerSec - dtSec);
+    }
+
+    if (!corrEnabled) {
+      const releaseAlpha = 1 - Math.exp(-dtSec / 0.012);
+      this.currentShiftSemis *= 1 - releaseAlpha;
+    } else if (activeMs <= 0.5 && vibPct >= 0) {
       this.currentShiftSemis = targetShiftSemis;
     } else {
-      let tauSec = Math.max(0.002, settings.retuneSpeedMs * 0.001);
-      if (vibPct < -0.5) {
+      let tauSec = Math.max(0.001, activeMs * 0.001);
+      if (vibPct < -0.5 && !inTrans) {
         const suppress = clamp(-vibPct * 0.01, 0, 1);
-        tauSec = Math.max(0.002, tauSec * (1 - suppress * 0.88));
+        tauSec = Math.max(0.001, tauSec * (1 - suppress * 0.88));
       }
       const alpha = 1 - Math.exp(-dtSec / tauSec);
       this.currentShiftSemis += (targetShiftSemis - this.currentShiftSemis) * alpha;

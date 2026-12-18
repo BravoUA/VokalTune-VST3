@@ -378,6 +378,91 @@ int main() {
     assert(viterbiRes.notes.front().nearestMidi == 69);
     assert(viterbiRes.notes.back().nearestMidi == 72);
 
+    // 16. Waves Tune Real-Time-style precision controls:
+    //     Correction ON/OFF, Correction %, independent Note Transition, Tolerance Cents/Time, Vibrato ON/OFF
+    auto runTone = [&](double freqHz, int blocks, TunerParamsSnapshot& pSnap) {
+        double ph = 0.0;
+        const double inc = kTwoPi * freqHz / sr;
+        for (int b = 0; b < blocks; ++b) {
+            for (int i = 0; i < blockSize; ++i) {
+                const float s = static_cast<float>(0.45 * std::sin(ph));
+                left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = s;
+                ph += inc;
+            }
+            float* tPtrs[2] = {left.data(), right.data()};
+            engine.processBlock(tPtrs, 2, blockSize, pSnap, &telemetry);
+        }
+    };
+
+    TunerParamsSnapshot wtParams;
+    wtParams.rootNote = 9;
+    wtParams.scaleIndex = 2;
+    wtParams.noteMask = aMinor;
+    wtParams.inputGateDb = -48.0f;
+    wtParams.humanizePercent = 0.0f;
+    wtParams.flexTunePercent = 0.0f;
+    wtParams.formantPreserve = false;
+    wtParams.retuneSpeedMs = 0.1f;
+    wtParams.noteTransitionMs = 0.1f;
+    wtParams.correctionEnabled = false;
+    wtParams.correctionPercent = 100.0f;
+    wtParams.toleranceCents = 0.0f;
+    wtParams.toleranceTimeMs = 0.0f;
+    wtParams.vibratoEnabled = true;
+
+    // 16a: Correction OFF smoothly reaches 0 semitone shift while keeping pitch detection alive
+    engine.reset();
+    runTone(448.0, 28, wtParams);
+    assert(telemetry.signalDetected.load());
+    assert(telemetry.targetMidiNote.load() == 69);
+    assert(std::fabs(telemetry.appliedSemitones.load()) < 0.02f);
+
+    // 16b: Correction 50% pulls only halfway toward A4 (448 Hz is ~+31.2 cents above A4 -> ~-0.156 st)
+    engine.reset();
+    wtParams.correctionEnabled = true;
+    wtParams.correctionPercent = 50.0f;
+    runTone(448.0, 28, wtParams);
+    const float halfShift = telemetry.appliedSemitones.load();
+    assert(halfShift < -0.10f && halfShift > -0.22f);
+
+    // 16c: Independent Note Transition (slow glide) vs fast attack Speed (0.1 ms)
+    engine.reset();
+    wtParams.correctionPercent = 100.0f;
+    wtParams.retuneSpeedMs = 0.1f;
+    wtParams.noteTransitionMs = 180.0f;
+    runTone(440.0, 20, wtParams); // lock on A4 (shift ~0)
+    runTone(493.883 * 1.02, 4, wtParams); // jump slightly sharp of B4 (~+34 cents above B4)
+    const float glideShift = telemetry.appliedSemitones.load();
+    // Should still be gliding slowly toward -0.34 st, NOT snapped immediately
+    assert(std::fabs(glideShift) < 0.25f);
+
+    // 16d: Tolerance Cents blocks switching when barely crossing into neighbor note
+    engine.reset();
+    wtParams.noteTransitionMs = 0.1f;
+    wtParams.toleranceCents = 85.0f;
+    runTone(440.0, 20, wtParams); // lock on A4 (MIDI 69)
+    assert(telemetry.targetMidiNote.load() == 69);
+    runTone(456.0, 12, wtParams); // ~62 cents sharp of A4 (< 85c tolerance) -> stays locked to A4
+    assert(telemetry.targetMidiNote.load() == 69);
+
+    // 16e: Tolerance Time delays switching briefly
+    engine.reset();
+    wtParams.toleranceCents = 0.0f;
+    wtParams.toleranceTimeMs = 120.0f;
+    runTone(440.0, 20, wtParams); // lock on A4
+    runTone(493.883, 6, wtParams); // ~32 ms < 120 ms -> stays on A4
+    assert(telemetry.targetMidiNote.load() == 69);
+    runTone(493.883, 28, wtParams); // > 120 ms -> switches to B4 (MIDI 71)
+    assert(telemetry.targetMidiNote.load() == 71);
+
+    // 16f: Vibrato OFF ignores +100% vibrato synthesis cleanly
+    wtParams.toleranceTimeMs = 0.0f;
+    wtParams.vibratoEnabled = false;
+    wtParams.vibratoControlPercent = 100.0f;
+    wtParams.vibratoOnsetMs = 0.0f;
+    runTone(440.0, 16, wtParams);
+    assert(std::fabs(telemetry.appliedSemitones.load()) < 0.02f);
+
     std::cout << "All VokalTune DSP tests passed (448=" << est448.freqHz
               << " Hz, low82=" << estLow.freqHz
               << " Hz, harm220=" << estHarm.freqHz
@@ -386,6 +471,8 @@ int main() {
               << ", cepUnity=" << maxCepUnityErr
               << ", sib=" << sibMaxStart << "/" << vowelAvg
               << ", notes=" << analysis.notes.size()
-              << ", viterbiNotes=" << viterbiRes.notes.size() << ").\n";
+              << ", viterbiNotes=" << viterbiRes.notes.size()
+              << ", halfShift=" << halfShift
+              << ", glideShift=" << glideShift << ").\n";
     return 0;
 }

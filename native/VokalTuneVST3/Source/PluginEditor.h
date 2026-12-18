@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <functional>
 #include <memory>
 #include "PluginLookAndFeel.h"
 #include "PluginProcessor.h"
@@ -21,7 +22,8 @@ public:
 private:
     struct LabeledKnob final : public juce::Component {
         LabeledKnob(const juce::String& titleText, const juce::String& suffixText,
-                    bool large, vokaltune::VokalTuneLookAndFeel& lf);
+                    bool large, vokaltune::VokalTuneLookAndFeel& lf,
+                    std::function<juce::String(double)> customFormatter = {});
         void resized() override;
         void paint(juce::Graphics& g) override;
 
@@ -30,12 +32,14 @@ private:
         juce::String suffix;
         bool isLarge = false;
         vokaltune::VokalTuneLookAndFeel& lookAndFeelRef;
+        std::function<juce::String(double)> formatter;
     };
 
     class CircularPitchDial final : public juce::Component {
     public:
         explicit CircularPitchDial(vokaltune::VokalTuneLookAndFeel& lf) : lf_(lf) {}
-        void update(bool voiced, int targetMidi, float centErr, float inDb, float outDb, bool bypassed);
+        void update(bool voiced, int targetMidi, float centErr, float inDb, float outDb,
+                    bool bypassed, bool correctionOff);
         void paint(juce::Graphics& g) override;
 
     private:
@@ -46,6 +50,7 @@ private:
         float inDb_ = -60.0f;
         float outDb_ = -60.0f;
         bool bypassed_ = false;
+        bool correctionOff_ = false;
     };
 
     class PianoScaleBar final : public juce::Component {
@@ -103,15 +108,19 @@ private:
     void applyViewMode(bool graphMode);
     void runAutoKey();
     void updateThemeColours();
+    void updateToggleLabels();
 
     VokalTuneAudioProcessor& processor_;
     vokaltune::VokalTuneLookAndFeel lookAndFeel_{true};
     bool graphMode_ = false;
     bool updatingScaleInternally_ = false;
+    bool syncingLink_ = false;
 
-    // Top bar
+    // Row 1: Top bar
     juce::Label brandLabel_;
     juce::Label modeBadge_;
+    juce::TextButton qualityButton_{"Low-Lat"};
+    juce::TextButton midiTargetButton_{"MIDI Target"};
     juce::TextButton themeButton_{"Light"};
     juce::TextButton bypassButton_{"Active"};
 
@@ -126,38 +135,93 @@ private:
     juce::TextButton autoModeButton_{"Auto Mode"};
     juce::TextButton graphModeButton_{"Graph (ARA)"};
 
-    std::unique_ptr<LabeledKnob> formantKnob_;
+    std::unique_ptr<LabeledKnob> formantShiftKnob_;
     std::unique_ptr<LabeledKnob> transposeKnob_;
     std::unique_ptr<LabeledKnob> refHzKnob_;
     std::unique_ptr<LabeledKnob> mixKnob_;
+    std::unique_ptr<LabeledKnob> outputGainKnob_;
 
-    // Row 3: Auto mode main knobs + central dial, or ARA graph
+    // Row 3: Left panel (Speed, Tolerance, Transition, Link, Vibrato)
+    juce::Label toleranceLabel_;
     std::unique_ptr<LabeledKnob> retuneKnob_;
-    std::unique_ptr<LabeledKnob> flexKnob_;
-    std::unique_ptr<LabeledKnob> vibratoKnob_;
-    std::unique_ptr<LabeledKnob> humanizeKnob_;
+    std::unique_ptr<LabeledKnob> tolCentsKnob_;
+    std::unique_ptr<LabeledKnob> tolTimeKnob_;
+    std::unique_ptr<LabeledKnob> noteTransitionKnob_;
+    juce::TextButton linkButton_{"LINK"};
+
+    juce::Label vibratoLabel_;
+    juce::TextButton vibratoOnButton_{"ON"};
+    juce::Slider vibratoSlider_;
+    juce::Label vibratoReadout_;
+
+    // Row 3: Center dial
     std::unique_ptr<CircularPitchDial> pitchDial_;
+
+    // Row 3: Right panel (Correction ON/OFF + %, Formant mode)
+    juce::Label correctionLabel_;
+    juce::TextButton correctionOnButton_{"ON"};
+    juce::Label correctionReadout_;
+    std::unique_ptr<LabeledKnob> correctionKnob_;
+    juce::Label formantModeLabel_;
+    juce::TextButton formantModeButton_{"Corrected"};
+
+    // Row 3 alternate: ARA Graph
     std::unique_ptr<AraPitchGraphView> araGraph_;
     juce::TextButton resetAraEditsButton_{"Reset Note Edits"};
 
-    // Row 4: Piano keyboard
+    // Row 4: Expression & Harmony strip
+    std::unique_ptr<LabeledKnob> flexKnob_;
+    std::unique_ptr<LabeledKnob> humanizeKnob_;
+    std::unique_ptr<LabeledKnob> sibilantGuardKnob_;
+    std::unique_ptr<LabeledKnob> vibratoRateKnob_;
+    std::unique_ptr<LabeledKnob> vibratoOnsetKnob_;
+    juce::TextButton harmonyButton_{"Harmony Off"};
+    std::unique_ptr<LabeledKnob> harmonyMixKnob_;
+    juce::ComboBox harmonyV1Box_;
+    juce::ComboBox harmonyV2Box_;
+
+    // Row 5: Piano keyboard
     juce::Label statusLine_;
     std::unique_ptr<PianoScaleBar> piano_;
 
-    // APVTS attachments
+    // APVTS attachments (declared last so they are destroyed first)
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> qualityAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiTargetAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> keyAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> scaleAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> rangeAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gateAtt_;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> formantAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> formantShiftAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transposeAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> refHzAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> mixAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAtt_;
+
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> retuneAtt_;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> flexAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tolCentsAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tolTimeAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noteTransitionAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> linkAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> vibratoOnAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> vibratoAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> correctionOnAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> correctionAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> formantModeAtt_;
+
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> flexAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> humanizeAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> sibilantGuardAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> vibratoRateAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> vibratoOnsetAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> harmonyAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> harmonyMixAtt_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> harmonyV1Att_;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> harmonyV2Att_;
+
+    juce::Rectangle<int> leftPanelBounds_;
+    juce::Rectangle<int> rightPanelBounds_;
+    juce::Rectangle<int> row4Bounds_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VokalTuneAudioProcessorEditor)
 };

@@ -65,7 +65,7 @@ juce_add_plugin(VokalTune
     FORMATS                    ${_vokaltune_formats}
     IS_SYNTH                   FALSE
     IS_MIDI_EFFECT             FALSE
-    NEEDS_MIDI_INPUT           FALSE
+    NEEDS_MIDI_INPUT           TRUE
     NEEDS_MIDI_OUTPUT          FALSE
     IS_ARA_EFFECT              TRUE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE

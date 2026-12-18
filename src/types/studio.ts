@@ -94,6 +94,14 @@ export interface TunerSettings {
   harmonyEnabled?: boolean;
   harmonyMix?: number; // 0..100 %
   harmonyVoices?: HarmonyVoiceSettings[];
+  // Real-time attack / transition / tolerance / correction controls
+  correctionEnabled?: boolean; // ON/OFF button next to CORRECTION knob
+  correctionPercent?: number; // 1..100 % pull strength toward target note
+  noteTransitionMs?: number; // 0.1..800 ms smooth glissando time between adjacent notes
+  toleranceCents?: number; // 0 (Off) .. 100 cents threshold before switching notes
+  toleranceTimeMs?: number; // 0 (Off) .. 500 ms hold threshold before switching notes
+  linkSpeedTransition?: boolean; // link SPEED & NOTE TRANSITION knobs
+  vibratoEnabled?: boolean; // ON/OFF toggle for vibrato processing (OFF = untouched 100%)
 }
 
 export interface MasteringChainSettings {

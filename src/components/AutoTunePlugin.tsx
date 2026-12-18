@@ -5,6 +5,7 @@ import {
   ChevronRight,
   ChevronUp,
   Download,
+  Link2,
   Mic,
   Play,
   Power,
@@ -59,11 +60,17 @@ export const QUICK_TUNER_PRESETS: QuickTunerPreset[] = [
   {
     id: 'modern-pop',
     label: 'Сучасний Поп',
-    hint: 'Збалансована корекція (18 мс) зі збереженням природних переходів.',
+    hint: 'Збалансована атака (18 мс) та плавний перехід між нотами (40 мс).',
     patch: {
+      correctionEnabled: true,
+      correctionPercent: 100,
       retuneSpeedMs: 18,
+      noteTransitionMs: 40,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
       humanizePercent: 25,
       flexTunePercent: 30,
+      vibratoEnabled: true,
       vibratoControlPercent: 0,
       formantPreserve: true,
       formantShiftSemitones: 0,
@@ -73,13 +80,38 @@ export const QUICK_TUNER_PRESETS: QuickTunerPreset[] = [
   },
   {
     id: 'antares-hard',
-    label: 'Класичний Hard (0 мс)',
-    hint: 'Миттєва фіксація ноти (0 мс) із пригніченням вібрато — поп і треп.',
+    label: 'Класичний Hard (0.1 мс)',
+    hint: 'Миттєва фіксація ноти (0.1 мс) зі згладженими переходами — поп і треп.',
     patch: {
-      retuneSpeedMs: 0,
+      correctionEnabled: true,
+      correctionPercent: 100,
+      retuneSpeedMs: 0.1,
+      noteTransitionMs: 15,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
       humanizePercent: 0,
       flexTunePercent: 0,
+      vibratoEnabled: true,
       vibratoControlPercent: -85,
+      formantPreserve: true,
+      dryWetMix: 100,
+    },
+  },
+  {
+    id: 'smooth-modern',
+    label: 'Швидка атака + Глісандо',
+    hint: 'Speed 0.1 мс і Note Transition 136.2 мс для виразного сучасного автотюну.',
+    patch: {
+      correctionEnabled: true,
+      correctionPercent: 100,
+      retuneSpeedMs: 0.1,
+      noteTransitionMs: 136.2,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
+      humanizePercent: 0,
+      flexTunePercent: 0,
+      vibratoEnabled: true,
+      vibratoControlPercent: 0,
       formantPreserve: true,
       dryWetMix: 100,
     },
@@ -89,9 +121,15 @@ export const QUICK_TUNER_PRESETS: QuickTunerPreset[] = [
     label: 'Прозорий (М’який)',
     hint: 'Делікатна корекція (55 мс), зберігає живий тембр і вібрато.',
     patch: {
+      correctionEnabled: true,
+      correctionPercent: 85,
       retuneSpeedMs: 55,
+      noteTransitionMs: 110,
+      toleranceCents: 15,
+      toleranceTimeMs: 25,
       humanizePercent: 60,
       flexTunePercent: 65,
+      vibratoEnabled: true,
       vibratoControlPercent: 0,
       formantPreserve: true,
       dryWetMix: 92,
@@ -102,9 +140,15 @@ export const QUICK_TUNER_PRESETS: QuickTunerPreset[] = [
     label: 'R&B / Соул (+Вібрато)',
     hint: 'Свобода для мелізмів і плавне контрольоване вібрато на довгих нотах.',
     patch: {
+      correctionEnabled: true,
+      correctionPercent: 95,
       retuneSpeedMs: 14,
+      noteTransitionMs: 75,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
       humanizePercent: 35,
       flexTunePercent: 45,
+      vibratoEnabled: true,
       vibratoControlPercent: 45,
       vibratoRateHz: 5.4,
       vibratoOnsetMs: 160,
@@ -119,9 +163,15 @@ export const QUICK_TUNER_PRESETS: QuickTunerPreset[] = [
     patch: {
       scaleId: 'chromatic',
       customNoteMask: buildNoteMask(0, 'chromatic'),
+      correctionEnabled: true,
+      correctionPercent: 100,
       retuneSpeedMs: 16,
+      noteTransitionMs: 36,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
       humanizePercent: 20,
       flexTunePercent: 35,
+      vibratoEnabled: true,
       vibratoControlPercent: -25,
       formantPreserve: true,
       dryWetMix: 100,
@@ -274,6 +324,42 @@ export function AutoTunePlugin({
   const refPitchVal = tuner.referencePitchHz ?? 440;
   const enabledNotesCount = tuner.customNoteMask.filter(Boolean).length;
   const currentPresetIdx = QUICK_TUNER_PRESETS.findIndex((p) => p.id === selectedPresetId);
+
+  const correctionEnabled = tuner.correctionEnabled !== false;
+  const correctionPct = tuner.correctionPercent ?? 100;
+  const noteTransitionMs = tuner.noteTransitionMs ?? tuner.retuneSpeedMs;
+  const toleranceCents = tuner.toleranceCents ?? 0;
+  const toleranceTimeMs = tuner.toleranceTimeMs ?? 0;
+  const isLinked = !!tuner.linkSpeedTransition;
+  const vibratoEnabled = tuner.vibratoEnabled !== false;
+  const vibratoDisplayPct = Math.round(100 + (tuner.vibratoControlPercent ?? 0));
+
+  const handleSpeedChange = (val: number) => {
+    const clamped = Math.max(0.1, Math.min(800, Number(val.toFixed(1))));
+    if (isLinked) {
+      update({ retuneSpeedMs: clamped, noteTransitionMs: clamped });
+    } else {
+      update({ retuneSpeedMs: clamped });
+    }
+  };
+
+  const handleTransitionChange = (val: number) => {
+    const clamped = Math.max(0.1, Math.min(800, Number(val.toFixed(1))));
+    if (isLinked) {
+      update({ noteTransitionMs: clamped, retuneSpeedMs: clamped });
+    } else {
+      update({ noteTransitionMs: clamped });
+    }
+  };
+
+  const handleToggleLink = () => {
+    const nextLinked = !isLinked;
+    if (nextLinked) {
+      update({ linkSpeedTransition: true, noteTransitionMs: tuner.retuneSpeedMs });
+    } else {
+      update({ linkSpeedTransition: false });
+    }
+  };
 
   return (
     <section
@@ -635,33 +721,192 @@ export function AutoTunePlugin({
 
       {/* Row 3: Central Stage — Auto Mode (Symmetrical Knobs + Dial) OR Graph Mode */}
       {pluginMode === 'auto' ? (
-        <div className="relative bg-gradient-to-b from-[#DCD8CF] to-[#D1CDC2] dark:from-[#262C2A] dark:to-[#1E2321] px-5 sm:px-10 pt-8 pb-4">
+        <div className="relative bg-gradient-to-b from-[#DCD8CF] to-[#D1CDC2] dark:from-[#262C2A] dark:to-[#1E2321] px-4 sm:px-7 pt-6 pb-4">
           {tuner.bypass && (
-            <div className="mb-4 text-center text-xs font-medium text-[#8F6D46] dark:text-[#C5A37A]">
+            <div className="mb-3 text-center text-xs font-medium text-[#8F6D46] dark:text-[#C5A37A]">
               Автотюн у режимі Bypass — натисніть Пробіл або кнопку живлення, щоб активувати корекцію
             </div>
           )}
+          {!tuner.bypass && !correctionEnabled && (
+            <div className="mb-3 text-center text-xs font-medium text-[#8F6D46] dark:text-[#C5A37A]">
+              Корекція висоти вимкнена (CORRECTION OFF) — індикація працює без зміщення тону
+            </div>
+          )}
 
-          <div className="max-w-[1120px] mx-auto flex flex-col lg:flex-row items-center justify-center lg:justify-between gap-7 lg:gap-4">
-            {/* Left pair */}
-            <div className="flex items-center justify-center gap-8 sm:gap-12 lg:gap-10">
-              <div className="lg:-mt-10">
-                <RotaryKnob
-                  label="Retune Speed"
-                  value={tuner.retuneSpeedMs}
-                  min={0}
-                  max={400}
-                  step={1}
-                  defaultValue={18}
-                  size="lg"
-                  formatValue={(v) => `${v} мс`}
-                  tooltipTitle="Швидкість корекції (Retune Speed)"
-                  tooltipDescription="Як швидко голос притягується до правильної ноти. 0 мс — миттєвий ефект автотюну, 15–30 мс — чистий поп, 60+ мс — природний вокал."
-                  onChange={(v) => update({ retuneSpeedMs: v })}
-                />
+          {/* Main 3-Zone Stage: Speed/Tolerance/Transition + Vibrato | Pitch Meter | Correction + Formant */}
+          <div className="max-w-[1180px] mx-auto grid grid-cols-1 lg:grid-cols-12 items-stretch gap-5">
+            {/* LEFT ZONE: SPEED · TOLERANCE · NOTE TRANSITION · LINK + VIBRATO BAR */}
+            <div className="lg:col-span-5 py-2 lg:pr-5 lg:border-r lg:border-[#BEB9AE]/55 dark:lg:border-[#343B38]/65 flex flex-col justify-between gap-4">
+              <div className="flex items-start justify-around gap-2 sm:gap-3">
+                {/* SPEED (Attack) */}
+                <div className="flex flex-col items-center gap-1.5">
+                  <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-xs font-semibold text-[#9EBFAF]">
+                    <span>{tuner.retuneSpeedMs.toFixed(1)}</span>
+                    <span className="text-[10px] text-[#7E8782]">ms</span>
+                  </div>
+                  <RotaryKnob
+                    label="SPEED"
+                    value={Math.max(0.1, tuner.retuneSpeedMs)}
+                    min={0.1}
+                    max={800}
+                    step={0.1}
+                    defaultValue={18}
+                    size="md"
+                    formatValue={(v) => `${v.toFixed(1)} мс`}
+                    tooltipTitle="SPEED (Швидкість атаки)"
+                    tooltipDescription="Швидкість підтягування початкової атаки ноти до правильного тону. 0.1 мс — майже миттєва реакція."
+                    onChange={handleSpeedChange}
+                  />
+                </div>
+
+                {/* Center: TOLERANCE (CENTS & TIME) + LINK */}
+                <div className="flex flex-col items-center gap-2 pt-0.5">
+                  <span className="text-[10px] font-semibold tracking-[0.14em] text-[#565C59] dark:text-[#98A19C]">
+                    TOLERANCE
+                  </span>
+                  <div className="flex items-start gap-2">
+                    <div className="flex flex-col items-center gap-1">
+                      <div className="px-1.5 py-0.5 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-[10px] text-[#C8CECB] min-w-[38px] text-center">
+                        {toleranceCents <= 0 ? 'Off' : `${toleranceCents}¢`}
+                      </div>
+                      <RotaryKnob
+                        label="CENTS"
+                        value={toleranceCents}
+                        min={0}
+                        max={100}
+                        step={1}
+                        defaultValue={0}
+                        size="sm"
+                        formatValue={(v) => (v <= 0 ? 'Off' : `${v}¢`)}
+                        tooltipTitle="TOLERANCE CENTS (Поріг у центах)"
+                        tooltipDescription="Відхилення в центах перед перемиканням на нову ноту. Off — перемикається одразу без затримок."
+                        onChange={(v) => update({ toleranceCents: v })}
+                      />
+                    </div>
+
+                    <div className="flex flex-col items-center gap-1">
+                      <div className="px-1.5 py-0.5 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-[10px] text-[#C8CECB] min-w-[42px] text-center">
+                        {toleranceTimeMs <= 0 ? 'Off' : `${toleranceTimeMs}ms`}
+                      </div>
+                      <RotaryKnob
+                        label="TIME"
+                        value={toleranceTimeMs}
+                        min={0}
+                        max={500}
+                        step={5}
+                        defaultValue={0}
+                        size="sm"
+                        formatValue={(v) => (v <= 0 ? 'Off' : `${v} мс`)}
+                        tooltipTitle="TOLERANCE TIME (Поріг у часі)"
+                        tooltipDescription="Час утримання нової ноти перед переходом на неї. Off — перемикання без очікування."
+                        onChange={(v) => update({ toleranceTimeMs: v })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="w-full flex items-center gap-1.5 pt-1">
+                    <div className="flex-1 h-px bg-[#B8B3A7] dark:bg-[#3A413E]" />
+                    <StudioTooltip
+                      title="LINK (Зв'язати Speed і Note Transition)"
+                      description="Синхронізує швидкість атаки та час переходу між нотами, щоб змінювати обидва параметри одночасно."
+                      placement="top"
+                    >
+                      <button
+                        type="button"
+                        onClick={handleToggleLink}
+                        aria-pressed={isLinked}
+                        className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[10px] font-semibold tracking-wider transition-colors cursor-pointer ${
+                          isLinked
+                            ? 'bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] border-[#3F5B52] dark:border-[#96B7AB]'
+                            : 'bg-[#D6D2C9] dark:bg-[#232826] text-[#4E5451] dark:text-[#98A19C] border-[#B8B3A7] dark:border-[#3A413E] hover:text-[#242826] dark:hover:text-[#E4E7E5]'
+                        }`}
+                      >
+                        <Link2 className="w-3 h-3" />
+                        LINK
+                      </button>
+                    </StudioTooltip>
+                    <div className="flex-1 h-px bg-[#B8B3A7] dark:bg-[#3A413E]" />
+                  </div>
+                </div>
+
+                {/* NOTE TRANSITION (Glide) */}
+                <div className="flex flex-col items-center gap-1.5">
+                  <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-xs font-semibold text-[#9EBFAF]">
+                    <span>{noteTransitionMs.toFixed(1)}</span>
+                    <span className="text-[10px] text-[#7E8782]">ms</span>
+                  </div>
+                  <RotaryKnob
+                    label="NOTE TRANSITION"
+                    value={Math.max(0.1, noteTransitionMs)}
+                    min={0.1}
+                    max={800}
+                    step={0.1}
+                    defaultValue={40}
+                    size="md"
+                    formatValue={(v) => `${v.toFixed(1)} мс`}
+                    tooltipTitle="NOTE TRANSITION (Перехід між нотами)"
+                    tooltipDescription="Час плавного глісандо при переході з однієї ноти на іншу. Дозволяє поєднати миттєву атаку Speed 0.1 ms і плавні переходи."
+                    onChange={handleTransitionChange}
+                  />
+                </div>
               </div>
 
-              <div className="lg:mt-10">
+              {/* Bottom Bar: VIBRATO ON + 0–200% Slider */}
+              <div className="pt-3 border-t border-[#C6C1B6] dark:border-[#2E3432] flex items-center gap-3">
+                <span className="text-[11px] font-semibold tracking-wider text-[#3B403D] dark:text-[#C8CECB] shrink-0">
+                  VIBRATO
+                </span>
+                <button
+                  type="button"
+                  onClick={() => update({ vibratoEnabled: !vibratoEnabled })}
+                  aria-pressed={vibratoEnabled}
+                  className={`px-2.5 py-1 rounded border text-[10px] font-semibold tracking-wider transition-colors cursor-pointer shrink-0 ${
+                    vibratoEnabled
+                      ? 'bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] border-[#3F5B52] dark:border-[#96B7AB]'
+                      : 'bg-[#D6D2C9] dark:bg-[#232826] text-[#565C59] dark:text-[#8E9691] border-[#B8B3A7] dark:border-[#3A413E]'
+                  }`}
+                >
+                  {vibratoEnabled ? 'ON' : 'OFF'}
+                </button>
+                <div className="flex-1 flex flex-col gap-0.5 min-w-[100px]">
+                  <input
+                    type="range"
+                    aria-label="VIBRATO 0-200%"
+                    min={0}
+                    max={200}
+                    step={1}
+                    value={vibratoDisplayPct}
+                    disabled={!vibratoEnabled}
+                    onChange={(e) => update({ vibratoControlPercent: Number(e.target.value) - 100 })}
+                    onDoubleClick={() => update({ vibratoControlPercent: 0 })}
+                    className={`w-full studio-slider ${!vibratoEnabled ? 'opacity-45' : ''}`}
+                  />
+                  <div className="flex justify-between text-[9px] font-mono text-[#686E6B] dark:text-[#7E8782] select-none">
+                    <span>0%</span>
+                    <span>100%</span>
+                    <span>200%</span>
+                  </div>
+                </div>
+                <div className="px-2 py-0.5 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-xs font-semibold text-[#C8CECB] min-w-[52px] text-center shrink-0">
+                  {vibratoEnabled ? `${vibratoDisplayPct}%` : '100%'}
+                </div>
+              </div>
+            </div>
+
+            {/* CENTER: Circular Pitch Meter + IN/OUT */}
+            <div className="lg:col-span-4 flex flex-col items-center justify-center gap-3">
+              <CircularPitchMeter
+                telemetry={telemetry}
+                bypass={tuner.bypass || !correctionEnabled}
+                abMode={abMode}
+                hold={hold}
+                heldNoteName={heldSnapshot.noteName}
+                heldTargetName={heldSnapshot.targetName}
+                heldCents={heldSnapshot.cents}
+                onToggleHold={() => setHold((prev) => !prev)}
+              />
+              {/* Compact Flex-Tune & Humanize pair below the meter */}
+              <div className="flex items-center justify-center gap-6">
                 <RotaryKnob
                   label="Flex-Tune"
                   value={tuner.flexTunePercent}
@@ -669,47 +914,12 @@ export function AutoTunePlugin({
                   max={100}
                   step={1}
                   defaultValue={30}
-                  size="md"
+                  size="sm"
                   formatValue={(v) => `${v}%`}
                   tooltipTitle="Flex-Tune (Гнучкість)"
-                  tooltipDescription="Послаблює притягування, коли ви співаєте близько до ідеальної ноти, пропускаючи природні під'їзди та мелізми."
+                  tooltipDescription="Послаблює притягування поблизу ідеальної ноти, пропускаючи природні під'їзди та мелізми."
                   onChange={(v) => update({ flexTunePercent: v })}
                 />
-              </div>
-            </div>
-
-            {/* Center Circular Pitch Gauge + IN/OUT */}
-            <CircularPitchMeter
-              telemetry={telemetry}
-              bypass={tuner.bypass}
-              abMode={abMode}
-              hold={hold}
-              heldNoteName={heldSnapshot.noteName}
-              heldTargetName={heldSnapshot.targetName}
-              heldCents={heldSnapshot.cents}
-              onToggleHold={() => setHold((prev) => !prev)}
-            />
-
-            {/* Right pair */}
-            <div className="flex items-center justify-center gap-8 sm:gap-12 lg:gap-10">
-              <div className="lg:mt-10">
-                <RotaryKnob
-                  label="Вібрато"
-                  value={tuner.vibratoControlPercent}
-                  min={-100}
-                  max={100}
-                  step={5}
-                  defaultValue={0}
-                  size="md"
-                  bipolar
-                  formatValue={(v) => `${v > 0 ? '+' : ''}${v}%`}
-                  tooltipTitle="Коливання і Вібрато"
-                  tooltipDescription="Вліво (-%) — пригнічує тремтіння та вирівнює ноту. Вправо (+%) — додає плавне контрольоване вібрато на тривалих нотах."
-                  onChange={(v) => update({ vibratoControlPercent: v })}
-                />
-              </div>
-
-              <div className="lg:-mt-10">
                 <RotaryKnob
                   label="Humanize"
                   value={tuner.humanizePercent}
@@ -717,12 +927,76 @@ export function AutoTunePlugin({
                   max={100}
                   step={1}
                   defaultValue={25}
-                  size="lg"
+                  size="sm"
                   formatValue={(v) => `${v}%`}
                   tooltipTitle="Humanize (Олюднення)"
-                  tooltipDescription="Сповільнює корекцію на довгих тягнутих нотах, щоб зберегти живу інтонацію без синтетичного звучання."
+                  tooltipDescription="Сповільнює корекцію на довгих тягнутих нотах, зберігаючи живу інтонацію."
                   onChange={(v) => update({ humanizePercent: v })}
                 />
+              </div>
+            </div>
+
+            {/* RIGHT ZONE: CORRECTION ON + 1–100% + FORMANT (Corrected / Non-Corrected) */}
+            <div className="lg:col-span-3 py-2 lg:pl-5 lg:border-l lg:border-[#BEB9AE]/55 dark:lg:border-[#343B38]/65 flex flex-col items-center justify-between gap-4">
+              <div className="w-full flex flex-col items-center gap-2">
+                <span className="text-[11px] font-semibold tracking-[0.14em] text-[#3B403D] dark:text-[#C8CECB]">
+                  CORRECTION
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => update({ correctionEnabled: !correctionEnabled })}
+                    aria-pressed={correctionEnabled}
+                    className={`px-3 py-1 rounded border text-[11px] font-semibold tracking-wider transition-colors cursor-pointer ${
+                      correctionEnabled
+                        ? 'bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] border-[#3F5B52] dark:border-[#96B7AB]'
+                        : 'bg-[#D6D2C9] dark:bg-[#232826] text-[#565C59] dark:text-[#8E9691] border-[#B8B3A7] dark:border-[#3A413E]'
+                    }`}
+                  >
+                    {correctionEnabled ? 'ON' : 'OFF'}
+                  </button>
+                  <div className="px-2.5 py-1 rounded bg-[#1A1E1D] border border-[#313835] font-mono tabular-nums text-xs font-semibold text-[#9EBFAF] min-w-[54px] text-center">
+                    {correctionPct}%
+                  </div>
+                </div>
+                <RotaryKnob
+                  label="Сила корекції"
+                  value={correctionPct}
+                  min={1}
+                  max={100}
+                  step={1}
+                  defaultValue={100}
+                  size="lg"
+                  disabled={!correctionEnabled}
+                  formatValue={(v) => `${v}%`}
+                  tooltipTitle="CORRECTION (1–100%)"
+                  tooltipDescription="Визначає, наскільки сильно вокал підтягується до цільової ноти. 100% — максимальне вирівнювання без відхилень."
+                  onChange={(v) => update({ correctionPercent: v })}
+                />
+              </div>
+
+              <div className="w-full pt-3 border-t border-[#C6C1B6] dark:border-[#2E3432] flex flex-col items-center gap-1.5">
+                <span className="text-[10px] font-semibold tracking-[0.14em] text-[#565C59] dark:text-[#98A19C]">
+                  FORMANT
+                </span>
+                <StudioTooltip
+                  title="FORMANT (Corrected / Non-Corrected)"
+                  description="Corrected зберігає природний тембр голосу навіть при значному зміщенні нот вгору чи вниз, запобігаючи ефекту «бурундука» або грубого баса."
+                  placement="top"
+                >
+                  <button
+                    type="button"
+                    onClick={() => update({ formantPreserve: !tuner.formantPreserve })}
+                    aria-pressed={tuner.formantPreserve}
+                    className={`w-full max-w-[176px] px-3 py-1.5 rounded-md border text-xs font-semibold transition-colors cursor-pointer ${
+                      tuner.formantPreserve
+                        ? 'bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] border-[#3F5B52] dark:border-[#96B7AB]'
+                        : 'bg-[#D6D2C9] dark:bg-[#232826] text-[#4E5451] dark:text-[#98A19C] border-[#B8B3A7] dark:border-[#3A413E] hover:text-[#242826] dark:hover:text-[#E4E7E5]'
+                    }`}
+                  >
+                    {tuner.formantPreserve ? 'Corrected' : 'Non-Corrected'}
+                  </button>
+                </StudioTooltip>
               </div>
             </div>
           </div>

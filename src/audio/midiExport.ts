@@ -152,6 +152,17 @@ export function generateReaperJsfxPlugin(tuner: TunerSettings): string {
   const inputIdx = getInputTypeIndex(tuner.inputType);
   const transpose = Math.max(-12, Math.min(12, Math.round(tuner.transposeSemitones ?? 0)));
   const refHz = Math.max(415, Math.min(465, Number((tuner.referencePitchHz ?? 440).toFixed(1))));
+  const speedMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.retuneSpeedMs).toFixed(1))));
+  const transMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.noteTransitionMs ?? speedMs).toFixed(1))));
+  const tolCents = Math.max(0, Math.min(100, Math.round(tuner.toleranceCents ?? 0)));
+  const tolTime = Math.max(0, Math.min(500, Math.round(tuner.toleranceTimeMs ?? 0)));
+  const corrOn = tuner.correctionEnabled !== false ? 1 : 0;
+  const corrPct = Math.max(1, Math.min(100, Math.round(tuner.correctionPercent ?? 100)));
+  const linkOn = tuner.linkSpeedTransition ? 1 : 0;
+  const vibOn = tuner.vibratoEnabled !== false ? 1 : 0;
+  const vibDispPct = Math.max(0, Math.min(200, Math.round(100 + (tuner.vibratoControlPercent ?? 0))));
+  const formantOn = tuner.formantPreserve ? 1 : 0;
+  const sibPct = Math.max(0, Math.min(100, Math.round(tuner.sibilantGuard ?? 85)));
   const maskInitLines = tuner.customNoteMask
     .slice(0, 12)
     .map((v, i) => `scale_mask[${i}] = ${v ? 1 : 0};`)
@@ -161,7 +172,7 @@ export function generateReaperJsfxPlugin(tuner: TunerSettings): string {
 tags:pitch vocal autotune correction
 author:VokalTune Studio
 
-// Real-time vocal pitch correction plugin (JSFX / EEL2).
+// Real-time vocal pitch correction plugin (JSFX / EEL2) with interactive UI.
 // Install: copy this file to REAPER/Effects/ and press F5 in the FX Browser.
 // Windows: %APPDATA%\\REAPER\\Effects\\
 // macOS:   ~/Library/Application Support/REAPER/Effects/
@@ -169,10 +180,10 @@ author:VokalTune Studio
 
 slider1:${root}<0,11,1{C,C#,D,D#,E,F,F#,G,G#,A,A#,B}>Key (Root Note)
 slider2:${scaleIdx}<0,8,1{Chromatic,Major,Minor,Harmonic Minor,Melodic Minor,Dorian,Phrygian,Minor Pentatonic,Major Pentatonic}>Scale
-slider3:${Math.round(tuner.retuneSpeedMs)}<0,400,1>Retune Speed (ms)
+slider3:${speedMs}<0.1,800,0.1>Speed / Attack (ms)
 slider4:${Math.round(tuner.humanizePercent)}<0,100,1>Humanize (%)
 slider5:${Math.round(tuner.flexTunePercent)}<0,100,1>Flex-Tune (%)
-slider6:${Math.round(tuner.vibratoControlPercent)}<-100,100,1>Vibrato / Stabilize (%)
+slider6:${vibDispPct}<0,200,1>Vibrato (%) [100=Natural]
 slider7:${tuner.vibratoRateHz.toFixed(1)}<3.5,8.0,0.1>Vibrato Rate (Hz)
 slider8:${transpose}<-12,12,1>Transpose (semitones)
 slider9:${Math.round(tuner.dryWetMix)}<0,100,1>Mix Dry/Wet (%)
@@ -181,7 +192,15 @@ slider11:${inputIdx}<0,2,1{Alto / Tenor,Soprano,Baritone / Bass}>Vocal Range
 slider12:${refHz}<415,465,0.5>Reference Pitch A4 (Hz)
 slider13:${tuner.outputGainDb.toFixed(1)}<-12,12,0.5>Output Gain (dB)
 slider14:${tuner.bypass ? 1 : 0}<0,1,1{Active,Bypass}>Bypass
-slider15:${Math.round(tuner.sibilantGuard ?? 85)}<0,100,1>Sibilant Guard (%)
+slider15:${sibPct}<0,100,1>Sibilant Guard (%)
+slider16:${corrOn}<0,1,1{OFF,ON}>Correction Switch
+slider17:${corrPct}<1,100,1>Correction (%)
+slider18:${transMs}<0.1,800,0.1>Note Transition (ms)
+slider19:${tolCents}<0,100,1>Tolerance Cents (0=Off)
+slider20:${tolTime}<0,500,1>Tolerance Time ms (0=Off)
+slider21:${linkOn}<0,1,1{Off,Linked}>Link Speed & Transition
+slider22:${vibOn}<0,1,1{OFF,ON}>Vibrato Switch
+slider23:${formantOn}<0,1,1{Non-Corrected,Corrected}>Formant Mode
 
 in_pin:left input
 in_pin:right input
@@ -233,6 +252,11 @@ last_hp = -1; last_lp = -1;
 hb0 = 1; hb1 = 0; hb2 = 0; ha1 = 0; ha2 = 0;
 lb0 = 1; lb1 = 0; lb2 = 0; la1 = 0; la2 = 0;
 
+// Real-time formant spectral tilt compensation filter (exact unity when unshifted)
+fmt_z1_l = 0; fmt_z2_l = 0; fmt_z1_r = 0; fmt_z2_r = 0;
+fmt_b0 = 1; fmt_b1 = 0; fmt_b2 = 0; fmt_a1 = 0; fmt_a2 = 0;
+fmt_last_gain = 999;
+
 smoothed_ratio = 1.0;
 target_ratio = 1.0;
 smoothed_gate = 0.0;
@@ -251,6 +275,8 @@ med_idx = 0;
 locked_midi = -1;
 cand_midi = -1;
 cand_streak = 0;
+cand_hold_sec = 0;
+trans_timer_sec = 0;
 hangover_cnt = 0;
 note_age_sec = 0;
 act_voiced = 0;
@@ -266,6 +292,11 @@ out_env = 0;
 prev_root = -1;
 prev_scale = -1;
 last_mouse_cap = 0;
+drag_id = 0;
+drag_start_y = 0;
+drag_start_val = 0;
+last_click_time = 0;
+last_click_id = -1;
 
 ratio_coeff = 1.0 - exp(-1.0 / (srate * 0.0015));
 gate_atk = 1.0 - exp(-1.0 / (srate * 0.004));
@@ -287,7 +318,7 @@ sib_hf_env = 0; sib_tot_env = 0; sib_bypass = 0;
 sib_env_a = 1.0 - exp(-1.0 / (srate * 0.004));
 sib_atk_a = 1.0 - exp(-1.0 / (srate * 0.0025));
 sib_rel_a = 1.0 - exp(-1.0 / (srate * 0.015));
-sib_guard = ${((tuner.sibilantGuard ?? 85) * 0.01).toFixed(2)};
+sib_guard = ${(sibPct * 0.01).toFixed(2)};
 
 ${maskInitLines}
 
@@ -308,6 +339,28 @@ function update_bp_coeffs(f_min, f_max) local(hp_hz, lp_hz, wh, ch, ah, ia0, wl,
     cl = cos(wl); al = sin(wl) * inv_s2; ia0 = 1.0 / (1.0 + al);
     lb0 = (1.0 - cl) * 0.5 * ia0; lb1 = (1.0 - cl) * ia0; lb2 = lb0;
     la1 = -2.0 * cl * ia0; la2 = (1.0 - al) * ia0;
+  );
+);
+
+function update_formant_tilt(shift_st, enabled) local(gain_db, A, w0, cw, alpha, sa, ia0) (
+  gain_db = enabled ? max(-8.0, min(8.0, -shift_st * 1.15)) : 0.0;
+  abs(gain_db - fmt_last_gain) > 0.15 ? (
+    fmt_last_gain = gain_db;
+    abs(gain_db) < 0.08 ? (
+      fmt_b0 = 1; fmt_b1 = 0; fmt_b2 = 0; fmt_a1 = 0; fmt_a2 = 0;
+    ) : (
+      A = 10 ^ (gain_db / 40.0);
+      w0 = 2.0 * $pi * 1650.0 / srate;
+      cw = cos(w0);
+      alpha = sin(w0) * 0.5 * sqrt((A + 1.0 / A) * 0.5 + 2.0);
+      sa = 2.0 * sqrt(A) * alpha;
+      ia0 = 1.0 / ((A + 1.0) - (A - 1.0) * cw + sa);
+      fmt_b0 = (A * ((A + 1.0) + (A - 1.0) * cw + sa)) * ia0;
+      fmt_b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cw)) * ia0;
+      fmt_b2 = (A * ((A + 1.0) + (A - 1.0) * cw - sa)) * ia0;
+      fmt_a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cw)) * ia0;
+      fmt_a2 = ((A + 1.0) - (A - 1.0) * cw - sa) * ia0;
+    );
   );
 );
 
@@ -343,6 +396,46 @@ function apply_scale_preset(r, sc) local(i) (
   );
 );
 
+function sync_params() (
+  cur_root = floor(slider1 + 0.5);
+  cur_scale = floor(slider2 + 0.5);
+  (prev_root >= 0 && (cur_root != prev_root || cur_scale != prev_scale)) ? (
+    apply_scale_preset(cur_root, cur_scale);
+  );
+  prev_root = cur_root;
+  prev_scale = cur_scale;
+
+  speed_ms = max(0.1, min(800.0, slider3));
+  trans_ms = max(0.1, min(800.0, slider18));
+  humanize_amt = slider4 * 0.01;
+  flex_amt = slider5 * 0.01;
+  vib_disp_pct = max(0.0, min(200.0, slider6));
+  vib_on = slider22 > 0.5 ? 1 : 0;
+  vib_pct = vib_on ? (vib_disp_pct - 100.0) : 0.0;
+  vib_rate = slider7;
+  transpose_st = slider8;
+  wet_mix = slider14 > 0.5 ? 0.0 : (slider9 * 0.01);
+  gate_db = slider10;
+  out_lin = 10 ^ (slider13 / 20.0);
+  ref_hz = slider12;
+  sib_guard = max(0.0, min(1.0, slider15 * 0.01));
+  corr_on = slider16 > 0.5 ? 1 : 0;
+  corr_amt = max(0.01, min(1.0, slider17 * 0.01));
+  tol_cents = max(0.0, min(100.0, slider19));
+  tol_time_sec = max(0.0, min(0.5, slider20 * 0.001));
+  link_on = slider21 > 0.5 ? 1 : 0;
+  formant_on = slider23 > 0.5 ? 1 : 0;
+
+  slider11 == 1 ? (
+    min_freq = 155; max_freq = 1100;
+  ) : slider11 == 2 ? (
+    min_freq = 68; max_freq = 440;
+  ) : (
+    min_freq = 92; max_freq = 740;
+  );
+  update_bp_coeffs(min_freq, max_freq);
+);
+
 function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
   any_on = 0;
   c = 0;
@@ -366,7 +459,6 @@ function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
   );
 );
 
-// 4-point Cubic Hermite (Catmull-Rom) ring-buffer reader
 function read_hermite(base, delay_samp) local(rp, i1, frac, y0, y1, y2, y3, c1, c2, c3) (
   rp = write_idx - delay_samp;
   i1 = floor(rp);
@@ -381,7 +473,6 @@ function read_hermite(base, delay_samp) local(rp, i1, frac, y0, y1, y2, y3, c1, 
   ((c3 * frac + c2) * frac + c1) * frac + y1;
 );
 
-// Exact full-rate YIN difference for a single lag (used for fine parabolic interpolation)
 function exact_diff(tau) local(i, acc, d) (
   acc = 0;
   i = 0;
@@ -406,7 +497,6 @@ function start_splice(shift_up) local(t0, xf_l, min_span, k, jump, avail, raw_ca
   );
   raw_cand = max(min_delay + 8, min(max_delay - 8, shift_up ? act_delay + jump : act_delay - jump));
 
-  // Backward-looking WSOLA micro-correlation refinement
   best_d = 0;
   act_voiced && t0 >= 20 ? (
     srch = min(10, floor(t0 * 0.15));
@@ -478,35 +568,104 @@ function set_note_str(pc) (
   strcpy(#nstr, "B");
 );
 
+function set_scale_str(sc) (
+  sc == 0 ? strcpy(#sstr, "Chromatic") :
+  sc == 1 ? strcpy(#sstr, "Major") :
+  sc == 2 ? strcpy(#sstr, "Minor") :
+  sc == 3 ? strcpy(#sstr, "Harm Min") :
+  sc == 4 ? strcpy(#sstr, "Mel Min") :
+  sc == 5 ? strcpy(#sstr, "Dorian") :
+  sc == 6 ? strcpy(#sstr, "Phrygian") :
+  sc == 7 ? strcpy(#sstr, "Min Pent") :
+  strcpy(#sstr, "Maj Pent");
+);
+
+function set_range_str(rg) (
+  rg == 1 ? strcpy(#rstr, "Soprano") :
+  rg == 2 ? strcpy(#rstr, "Bass/Bar") :
+  strcpy(#rstr, "Alto/Ten");
+);
+
+function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr, active_col) local(norm, ang, px, py, clicked, tw, th, a0, a1, s_i, aa, x1, y1, x2, y2, now_t) (
+  norm = vmax > vmin ? max(0.0, min(1.0, (val - vmin) / (vmax - vmin))) : 0.0;
+  // Track dots
+  s_i = 0;
+  while (s_i <= 24) (
+    aa = (-135.0 + (s_i / 24.0) * 270.0 - 90.0) * $pi / 180.0;
+    s_i / 24.0 <= norm && active_col ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.24, 0.27, 0.26, 1);
+    x1 = cx + cos(aa) * (rad + 3);
+    y1 = cy + sin(aa) * (rad + 3);
+    x2 = cx + cos(aa) * (rad + 6);
+    y2 = cy + sin(aa) * (rad + 6);
+    gfx_line(x1, y1, x2, y2, 1);
+    s_i += 1;
+  );
+  // Knob cap
+  gfx_set(0.15, 0.17, 0.165, 1);
+  gfx_circle(cx, cy, rad, 1, 1);
+  gfx_set(drag_id == id ? 0.52 : 0.30, drag_id == id ? 0.66 : 0.34, drag_id == id ? 0.61 : 0.32, 1);
+  gfx_circle(cx, cy, rad, 0, 1);
+  // Pointer line
+  ang = (-135.0 + norm * 270.0 - 90.0) * $pi / 180.0;
+  px = cx + cos(ang) * (rad - 4);
+  py = cy + sin(ang) * (rad - 4);
+  active_col ? gfx_set(0.92, 0.93, 0.91, 1) : gfx_set(0.45, 0.49, 0.47, 1);
+  gfx_line(cx + cos(ang) * (rad * 0.32), cy + sin(ang) * (rad * 0.32), px, py, 1);
+
+  // Label above
+  gfx_setfont(2, "Arial", 10, 'b');
+  gfx_set(0.68, 0.72, 0.70, 1);
+  gfx_measurestr(lbl, tw, th);
+  gfx_x = cx - tw * 0.5; gfx_y = cy - rad - 20;
+  gfx_drawstr(lbl);
+
+  // Value readout below
+  gfx_setfont(2, "Arial", 11);
+  active_col ? gfx_set(0.62, 0.75, 0.69, 1) : gfx_set(0.50, 0.54, 0.52, 1);
+  gfx_measurestr(valstr, tw, th);
+  gfx_x = cx - tw * 0.5; gfx_y = cy + rad + 8;
+  gfx_drawstr(valstr);
+
+  // Mouse interaction (drag vertical, double-click resets)
+  clicked = (mouse_cap & 1) && !(last_mouse_cap & 1);
+  clicked && (mouse_x >= cx - rad - 6 && mouse_x <= cx + rad + 6 && mouse_y >= cy - rad - 6 && mouse_y <= cy + rad + 6) ? (
+    now_t = time_precise();
+    (last_click_id == id && (now_t - last_click_time) < 0.32) ? (
+      last_click_id = -1;
+      drag_id = 0;
+      def_v;
+    ) : (
+      last_click_id = id;
+      last_click_time = now_t;
+      drag_id = id;
+      drag_start_y = mouse_y;
+      drag_start_val = val;
+      val;
+    );
+  ) : (drag_id == id && (mouse_cap & 1)) ? (
+    a0 = (drag_start_y - mouse_y) / ((mouse_cap & 8) ? 480.0 : 145.0);
+    a1 = max(vmin, min(vmax, drag_start_val + a0 * (vmax - vmin)));
+    step_v > 0 ? floor(a1 / step_v + 0.5) * step_v : a1;
+  ) : val;
+);
+
+function draw_toggle_btn(bx, by, bw, bh, lbl, active) local(hit, tw, th) (
+  active ? gfx_set(0.35, 0.50, 0.45, 1) : gfx_set(0.18, 0.21, 0.20, 1);
+  gfx_rect(bx, by, bw, bh);
+  active ? gfx_set(0.55, 0.70, 0.64, 1) : gfx_set(0.32, 0.36, 0.34, 1);
+  gfx_line(bx, by, bx + bw, by); gfx_line(bx, by + bh, bx + bw, by + bh);
+  gfx_line(bx, by, bx, by + bh); gfx_line(bx + bw, by, bx + bw, by + bh);
+  gfx_setfont(2, "Arial", 10, 'b');
+  active ? gfx_set(0.95, 0.96, 0.94, 1) : gfx_set(0.68, 0.72, 0.70, 1);
+  gfx_measurestr(lbl, tw, th);
+  gfx_x = bx + (bw - tw) * 0.5; gfx_y = by + (bh - th) * 0.5;
+  gfx_drawstr(lbl);
+  hit = (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= bx && mouse_x <= bx + bw && mouse_y >= by && mouse_y <= by + bh;
+  hit;
+);
+
 @slider
-cur_root = floor(slider1 + 0.5);
-cur_scale = floor(slider2 + 0.5);
-(prev_root >= 0 && (cur_root != prev_root || cur_scale != prev_scale)) ? (
-  apply_scale_preset(cur_root, cur_scale);
-);
-prev_root = cur_root;
-prev_scale = cur_scale;
-
-retune_ms = max(0.0, slider3);
-humanize_amt = slider4 * 0.01;
-flex_amt = slider5 * 0.01;
-vib_pct = slider6;
-vib_rate = slider7;
-transpose_st = slider8;
-wet_mix = slider14 > 0.5 ? 0.0 : (slider9 * 0.01);
-gate_db = slider10;
-out_lin = 10 ^ (slider13 / 20.0);
-ref_hz = slider12;
-sib_guard = max(0.0, min(1.0, slider15 * 0.01));
-
-slider11 == 1 ? (
-  min_freq = 155; max_freq = 1100;
-) : slider11 == 2 ? (
-  min_freq = 68; max_freq = 440;
-) : (
-  min_freq = 92; max_freq = 740;
-);
-update_bp_coeffs(min_freq, max_freq);
+sync_params();
 
 @sample
 in_l = spl0;
@@ -533,7 +692,6 @@ hop_cnt >= hop_size ? (
   hop_cnt = 0;
   dt_sec = hop_size / srate;
 
-  // Linearize band-pass buffer (DC already stripped by Butterworth HPF); compute energy split
   raw_sum = 0; raw_sq = 0; bp_energy = 0; half_energy = 0;
   i = 0;
   loop(ana_size,
@@ -560,7 +718,6 @@ hop_cnt >= hop_size ? (
   det_voiced = 0;
   det_freq = 0;
 
-  // Reject silence, unvoiced fricatives/sibilants/rumble, and half-silent onset/release edges
   gate_open && rms >= 0.001 && bp_energy >= raw_energy * 0.12 && half_energy >= bp_energy * 0.08 && sec_half_energy >= bp_energy * 0.08 ? (
     min_tau = max(4, floor(srate / max_freq));
     max_tau = min(half_len - 2, ceil(srate / min_freq));
@@ -573,7 +730,6 @@ hop_cnt >= hop_size ? (
       while (tau <= max_tau + 1) (
         acc = 0;
         i = 0;
-        // Stride-2 coarse scan is alias-free because ana_lin is low-passed <= 2400 Hz
         loop(n_coarse,
           d = ana_lin[i] - ana_lin[i + tau];
           acc += d * d;
@@ -585,7 +741,6 @@ hop_cnt >= hop_size ? (
         tau += 1;
       );
 
-      // Score all local minima of CMNDF with sub-harmonic penalty & causal continuity
       has_prev = last_voiced_midi > 0 && unvoiced_cnt <= 6;
       steady_amp = has_prev && rms > last_rms * 0.55 && rms < last_rms * 1.8;
       best_tau = -1;
@@ -600,7 +755,6 @@ hop_cnt >= hop_size ? (
         cv = cmndf_buf[tau];
         cv < 0.45 && cv <= cmndf_buf[tau - 1] && cv <= cmndf_buf[tau + 1] ? (
           emit = (1.0 - cv) * 2.6 - 0.08 * (log(tau) * inv_ln2 - log_tmin);
-          // Sub-harmonic penalty (2*T, 3*T)
           sub2 = floor(tau * 0.5 + 0.5);
           sub2 >= min_tau ? (
             ms = min(cmndf_buf[sub2], min(cmndf_buf[max(min_tau, sub2 - 1)], cmndf_buf[min(max_tau, sub2 + 1)]));
@@ -635,7 +789,6 @@ hop_cnt >= hop_size ? (
       );
 
       best_tau > 0 && (1.0 - cmndf_buf[best_tau] * 0.85) >= (has_prev ? 0.56 : 0.62) ? (
-        // Exact full-rate diff refinement + unbiased parabolic interpolation (YIN Step 5)
         d0 = best_tau > 1 ? exact_diff(best_tau - 1) : exact_diff(best_tau);
         d1 = exact_diff(best_tau);
         d2 = best_tau < max_tau ? exact_diff(best_tau + 1) : d1;
@@ -671,12 +824,15 @@ hop_cnt >= hop_size ? (
       hangover_cnt += 1;
       act_voiced = 1;
       act_period = last_period;
-      target_ratio = 2.0 ^ (max(-12, min(12, cur_shift + transpose_st)) / 12.0);
+      total_shift = max(-12, min(12, cur_shift + transpose_st));
+      target_ratio = 2.0 ^ (total_shift / 12.0);
+      update_formant_tilt(total_shift, formant_on && corr_on);
     ) : (
-      locked_midi = -1; cand_midi = -1; cand_streak = 0; hangover_cnt = 0;
-      note_age_sec = 0; act_voiced = 0;
+      locked_midi = -1; cand_midi = -1; cand_streak = 0; cand_hold_sec = 0; trans_timer_sec = 0;
+      hangover_cnt = 0; note_age_sec = 0; act_voiced = 0;
       cur_shift *= exp(-dt_sec / 0.018);
       target_ratio = 2.0 ^ (max(-12, min(12, cur_shift)) / 12.0);
+      update_formant_tilt(0, 0);
       disp_detected = 0;
     );
   ) : (
@@ -689,25 +845,26 @@ hop_cnt >= hop_size ? (
     q_midi = quantize_midi(det_midi);
 
     locked_midi < 0 ? (
-      locked_midi = q_midi; cand_midi = -1; cand_streak = 0; note_age_sec = 0;
-      cur_shift *= 0.25;
+      locked_midi = q_midi; cand_midi = -1; cand_streak = 0; cand_hold_sec = 0; trans_timer_sec = 0;
+      note_age_sec = 0; cur_shift *= 0.25;
     ) : q_midi != locked_midi ? (
-      dist_lock = abs(det_midi - locked_midi);
-      q_midi == cand_midi ? cand_streak += 1 : ( cand_midi = q_midi; cand_streak = 1; );
-      ((dist_lock > 0.62 && cand_streak >= 2) || dist_lock > 1.15) ? (
-        new_diff = q_midi - det_midi;
-        locked_midi = q_midi; cand_midi = -1; cand_streak = 0; note_age_sec = 0;
-        retune_ms > 10 && cur_shift * new_diff <= 0 ? cur_shift *= 0.3;
+      dist_cents = abs(det_midi - locked_midi) * 100.0;
+      q_midi == cand_midi ? ( cand_streak += 1; cand_hold_sec += dt_sec; ) : ( cand_midi = q_midi; cand_streak = 1; cand_hold_sec = dt_sec; );
+      cents_ok = tol_cents <= 0.0 || dist_cents >= tol_cents || dist_cents > 150.0;
+      time_ok = tol_time_sec <= 0.0 || cand_hold_sec >= tol_time_sec;
+      cents_ok && time_ok ? (
+        locked_midi = q_midi; cand_midi = -1; cand_streak = 0; cand_hold_sec = 0;
+        note_age_sec = 0; trans_timer_sec = max(0.0, trans_ms * 0.001);
       ) : note_age_sec += dt_sec;
     ) : (
-      cand_midi = -1; cand_streak = 0; note_age_sec += dt_sec;
+      cand_midi = -1; cand_streak = 0; cand_hold_sec = 0; note_age_sec += dt_sec;
     );
 
     diff_semis = locked_midi - det_midi;
     cent_err = -diff_semis * 100.0;
 
-    // Continuous smoothstep Flex-Tune & Humanize
-    strength = 1.0;
+    corr_scale = corr_on ? corr_amt : 0.0;
+    strength = corr_scale;
     flex_amt > 0.005 ? (
       nd = min(1.0, abs(diff_semis) / 0.5);
       strength *= 1.0 - flex_amt * 0.65 * (nd * nd * (3.0 - 2.0 * nd));
@@ -718,10 +875,10 @@ hop_cnt >= hop_size ? (
 
     target_shift = diff_semis * strength;
     vib_off = 0.0;
-    vib_pct < -0.5 ? (
+    corr_on && vib_pct < -0.5 ? (
       supp = min(1.0, abs(vib_pct) * 0.01);
-      target_shift += (diff_semis - target_shift) * supp * 0.85;
-    ) : vib_pct > 0.5 ? (
+      target_shift += (diff_semis * corr_scale - target_shift) * supp * 0.85;
+    ) : corr_on && vib_pct > 0.5 ? (
       add_a = min(1.0, vib_pct * 0.01);
       onset_g = max(0.0, min(1.0, (note_age_sec - 0.18) / 0.22));
       vib_phase += 2.0 * $pi * vib_rate * dt_sec;
@@ -729,17 +886,23 @@ hop_cnt >= hop_size ? (
       vib_off = sin(vib_phase) * (add_a * 0.45) * onset_g;
     );
 
-    // Smooth shift_semis directly (never absolute MIDI) so leaps never drag in-tune notes
-    retune_ms <= 0.5 && vib_pct >= 0 ? (
+    in_trans = trans_timer_sec > 0.0;
+    active_ms = in_trans ? trans_ms : speed_ms;
+    in_trans ? trans_timer_sec = max(0.0, trans_timer_sec - dt_sec);
+
+    !corr_on ? (
+      cur_shift *= exp(-dt_sec / 0.012);
+    ) : active_ms <= 0.5 && vib_pct >= 0 ? (
       cur_shift = target_shift;
     ) : (
-      tau_sec = max(0.002, retune_ms * 0.001);
-      vib_pct < -0.5 ? tau_sec = max(0.002, tau_sec * (1.0 - min(1.0, abs(vib_pct) * 0.01) * 0.88));
+      tau_sec = max(0.001, active_ms * 0.001);
+      vib_pct < -0.5 && !in_trans ? tau_sec = max(0.001, tau_sec * (1.0 - min(1.0, abs(vib_pct) * 0.01) * 0.88));
       cur_shift += (target_shift - cur_shift) * (1.0 - exp(-dt_sec / tau_sec));
     );
 
     total_shift = max(-12.0, min(12.0, cur_shift + vib_off + transpose_st));
     target_ratio = 2.0 ^ (total_shift / 12.0);
+    update_formant_tilt(total_shift, formant_on && corr_on);
     disp_detected = 1;
     disp_midi = locked_midi;
     disp_cents = max(-100, min(100, cent_err));
@@ -800,12 +963,21 @@ slider14 < 0.5 ? (
     wet_l = read_hermite(ring_l, a_del);
     wet_r = read_hermite(ring_r, a_del);
   );
+
+  // Apply formant tilt compensation on wet shifted signal
+  fmt_l = fmt_b0 * wet_l + fmt_z1_l;
+  fmt_z1_l = fmt_b1 * wet_l - fmt_a1 * fmt_l + fmt_z2_l;
+  fmt_z2_l = fmt_b2 * wet_l - fmt_a2 * fmt_l;
+  fmt_r = fmt_b0 * wet_r + fmt_z1_r;
+  fmt_z1_r = fmt_b1 * wet_r - fmt_a1 * fmt_r + fmt_z2_r;
+  fmt_z2_r = fmt_b2 * wet_r - fmt_a2 * fmt_r;
+
   dry_idx = (write_idx - nom_delay) & ring_mask;
   dry_dl = ring_l[dry_idx];
   dry_dr = ring_r[dry_idx];
   eff_wet = wet_mix * (1.0 - sib_bypass);
-  spl0 = (dry_dl * (1.0 - eff_wet) + wet_l * eff_wet) * out_lin;
-  spl1 = (dry_dr * (1.0 - eff_wet) + wet_r * eff_wet) * out_lin;
+  spl0 = (dry_dl * (1.0 - eff_wet) + fmt_l * eff_wet) * out_lin;
+  spl1 = (dry_dr * (1.0 - eff_wet) + fmt_r * eff_wet) * out_lin;
 ) : (
   spl0 = in_l;
   spl1 = in_r;
@@ -822,34 +994,153 @@ write_idx = (write_idx + 1) & ring_mask;
 abs_out = max(abs(spl0), abs(spl1));
 out_env = abs_out > out_env ? abs_out : out_env * 0.9994;
 
-@gfx 560 250
+@gfx 760 400
+!(mouse_cap & 1) ? drag_id = 0;
+
 // Calm matte graphite & dusty sage embedded REAPER interface
 gfx_set(0.11, 0.13, 0.125, 1);
 gfx_rect(0, 0, gfx_w, gfx_h);
 
-// Header bar
+// Row 1: Header Bar (Interactive Key, Scale, Range, Bypass)
 gfx_set(0.145, 0.165, 0.158, 1);
-gfx_rect(0, 0, gfx_w, 30);
+gfx_rect(0, 0, gfx_w, 40);
 gfx_set(0.22, 0.25, 0.24, 1);
-gfx_line(0, 30, gfx_w, 30);
+gfx_line(0, 40, gfx_w, 40);
 
-gfx_setfont(1, "Arial", 13, 'b');
-gfx_set(0.86, 0.88, 0.87, 1);
-gfx_x = 14; gfx_y = 8;
+gfx_setfont(1, "Arial", 14, 'b');
+gfx_set(0.88, 0.90, 0.89, 1);
+gfx_x = 14; gfx_y = 11;
 gfx_drawstr("VOKALTUNE STUDIO");
 
-gfx_setfont(2, "Arial", 11);
-gfx_set(0.60, 0.65, 0.62, 1);
-gfx_x = gfx_w - 155; gfx_y = 9;
-slider14 > 0.5 ? gfx_drawstr("BYPASS (RAW)") : gfx_printf("Retune: %d ms | Mix: %d%%", slider3, slider9);
+// Key selector button
+set_note_str(floor(slider1 + 0.5));
+sprintf(#btn_key, "KEY: %s", #nstr);
+draw_toggle_btn(195, 8, 76, 24, #btn_key, 1) ? (
+  slider1 = (floor(slider1 + 0.5) + 1) % 12;
+  slider_automate(slider1);
+  sync_params();
+);
 
-// Circular pitch meter
-cx = gfx_w * 0.5;
-cy = 112;
-gfx_set(0.085, 0.10, 0.095, 1);
-gfx_circle(cx, cy, 66, 1, 1);
+// Scale selector button
+set_scale_str(floor(slider2 + 0.5));
+sprintf(#btn_sc, "%s", #sstr);
+draw_toggle_btn(279, 8, 108, 24, #btn_sc, 1) ? (
+  slider2 = (floor(slider2 + 0.5) + 1) % 9;
+  slider_automate(slider2);
+  sync_params();
+);
+
+// Vocal Range selector button
+set_range_str(floor(slider11 + 0.5));
+draw_toggle_btn(395, 8, 86, 24, #rstr, 0) ? (
+  slider11 = (floor(slider11 + 0.5) + 1) % 3;
+  slider_automate(slider11);
+  sync_params();
+);
+
+// Bypass button
+draw_toggle_btn(gfx_w - 102, 8, 88, 24, slider14 > 0.5 ? "BYPASS ON" : "ACTIVE", slider14 < 0.5) ? (
+  slider14 = slider14 > 0.5 ? 0 : 1;
+  slider_automate(slider14);
+  sync_params();
+);
+
+// Unified background with subtle vertical hairlines separating Left / Meter / Right
+gfx_set(0.20, 0.23, 0.22, 1);
+gfx_line(332, 56, 332, 246);
+gfx_line(564, 56, 564, 246);
+gfx_line(12, 260, gfx_w - 12, 260);
+
+// ---- LEFT PANEL ----
+sprintf(#s_spd, "%.1f ms", slider3);
+new_v = draw_knob(1, 64, 110, 28, slider3, 0.1, 800, 18, 0.1, "SPEED", #s_spd, 1);
+abs(new_v - slider3) > 0.001 ? (
+  slider3 = new_v;
+  slider21 > 0.5 ? ( slider18 = new_v; slider_automate(slider18); );
+  slider_automate(slider3);
+  sync_params();
+);
+
+// Tolerance Cents
+slider19 <= 0.5 ? strcpy(#s_tc, "Off") : sprintf(#s_tc, "%dc", floor(slider19 + 0.5));
+new_v = draw_knob(2, 140, 100, 18, slider19, 0, 100, 0, 1, "TOL C", #s_tc, slider19 > 0.5);
+abs(new_v - slider19) > 0.001 ? (
+  slider19 = new_v;
+  slider_automate(slider19);
+  sync_params();
+);
+
+// Tolerance Time
+slider20 <= 0.5 ? strcpy(#s_tt, "Off") : sprintf(#s_tt, "%dms", floor(slider20 + 0.5));
+new_v = draw_knob(3, 196, 100, 18, slider20, 0, 500, 0, 5, "TOL T", #s_tt, slider20 > 0.5);
+abs(new_v - slider20) > 0.001 ? (
+  slider20 = new_v;
+  slider_automate(slider20);
+  sync_params();
+);
+
+// LINK button
+draw_toggle_btn(138, 148, 60, 20, "LINK", slider21 > 0.5) ? (
+  slider21 = slider21 > 0.5 ? 0 : 1;
+  slider21 > 0.5 ? ( slider18 = slider3; slider_automate(slider18); );
+  slider_automate(slider21);
+  sync_params();
+);
+
+// NOTE TRANSITION knob
+sprintf(#s_trn, "%.1f ms", slider18);
+new_v = draw_knob(4, 272, 110, 28, slider18, 0.1, 800, 40, 0.1, "TRANSITION", #s_trn, 1);
+abs(new_v - slider18) > 0.001 ? (
+  slider18 = new_v;
+  slider21 > 0.5 ? ( slider3 = new_v; slider_automate(slider3); );
+  slider_automate(slider18);
+  sync_params();
+);
+
+// VIBRATO bar (ON toggle + 0–200% slider)
 gfx_set(0.22, 0.25, 0.24, 1);
-gfx_circle(cx, cy, 66, 0, 1);
+gfx_line(22, 188, 316, 188);
+draw_toggle_btn(24, 204, 62, 24, slider22 > 0.5 ? "VIB ON" : "VIB OFF", slider22 > 0.5) ? (
+  slider22 = slider22 > 0.5 ? 0 : 1;
+  slider_automate(slider22);
+  sync_params();
+);
+
+// Horizontal Vibrato Slider (0..200%)
+vsx = 98; vsy = 214; vsw = 158; vsh = 6;
+gfx_set(0.08, 0.095, 0.09, 1);
+gfx_rect(vsx, vsy, vsw, vsh);
+vnorm = max(0.0, min(1.0, slider6 / 200.0));
+gfx_set(slider22 > 0.5 ? 0.52 : 0.30, slider22 > 0.5 ? 0.66 : 0.34, slider22 > 0.5 ? 0.61 : 0.32, 1);
+gfx_rect(vsx, vsy, vsw * vnorm, vsh);
+// Center 100% tick
+gfx_set(0.75, 0.78, 0.76, 1);
+gfx_line(vsx + vsw * 0.5, vsy - 4, vsx + vsw * 0.5, vsy + vsh + 4);
+// Thumb
+thx = vsx + vsw * vnorm;
+gfx_set(0.90, 0.92, 0.90, 1);
+gfx_rect(thx - 4, vsy - 5, 8, vsh + 10);
+// Mouse drag on vibrato slider
+(mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6 && mouse_x <= vsx + vsw + 6 && mouse_y >= vsy - 10 && mouse_y <= vsy + vsh + 10 ? (
+  drag_id = 50;
+);
+drag_id == 50 && (mouse_cap & 1) ? (
+  slider6 = max(0, min(200, floor(((mouse_x - vsx) / vsw) * 200 + 0.5)));
+  slider_automate(slider6);
+  sync_params();
+);
+gfx_setfont(2, "Arial", 11, 'b');
+gfx_set(0.76, 0.80, 0.78, 1);
+gfx_x = 266; gfx_y = 209;
+slider22 > 0.5 ? gfx_printf("%d%%", floor(slider6 + 0.5)) : gfx_drawstr("100%");
+
+// ---- CENTER: CIRCULAR PITCH METER + IN/OUT ----
+cx = 448;
+cy = 150;
+gfx_set(0.085, 0.10, 0.095, 1);
+gfx_circle(cx, cy, 78, 1, 1);
+gfx_set(0.22, 0.25, 0.24, 1);
+gfx_circle(cx, cy, 78, 0, 1);
 
 seg_n = 36;
 half_n = seg_n * 0.5;
@@ -861,39 +1152,39 @@ while (si < seg_n) (
   dist = is_r ? (si - half_n + 1) : (half_n - si);
   is_lit = disp_detected && ((disp_cents > 2 && is_r && dist <= lit_n) || (disp_cents < -2 && !is_r && dist <= lit_n));
   is_lit ? (
-    abs(disp_cents) > 38 || slider14 > 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.52, 0.66, 0.61, 1);
+    abs(disp_cents) > 38 || slider14 > 0.5 || slider16 < 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.52, 0.66, 0.61, 1);
   ) : (
     gfx_set(0.20, 0.23, 0.22, 1);
   );
-  x1 = cx + cos(ang) * 48; y1 = cy + sin(ang) * 48;
-  x2 = cx + cos(ang) * 60; y2 = cy + sin(ang) * 60;
+  x1 = cx + cos(ang) * 58; y1 = cy + sin(ang) * 58;
+  x2 = cx + cos(ang) * 72; y2 = cy + sin(ang) * 72;
   gfx_line(x1, y1, x2, y2, 1);
   si += 1;
 );
 
-// Center note label
-gfx_setfont(3, "Arial", 34, 'b');
+gfx_setfont(3, "Arial", 36, 'b');
 disp_detected ? (
-  slider14 > 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.62, 0.75, 0.69, 1);
+  slider14 > 0.5 || slider16 < 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.62, 0.75, 0.69, 1);
   pc = ((disp_midi % 12) + 12) % 12;
-  oct = floor(disp_midi / 12) - 1;
   set_note_str(pc);
   gfx_measurestr(#nstr, tw, th);
-  gfx_x = cx - tw * 0.5; gfx_y = cy - th * 0.5 - 4;
+  gfx_x = cx - tw * 0.5; gfx_y = cy - th * 0.5 - 6;
   gfx_drawstr(#nstr);
   gfx_setfont(2, "Arial", 11);
   gfx_set(0.62, 0.66, 0.64, 1);
-  gfx_x = cx - 22; gfx_y = cy + 20;
-  gfx_printf("%+d cents", disp_cents);
+  sprintf(#cstr, "%+dc", disp_cents);
+  gfx_measurestr(#cstr, tw, th);
+  gfx_x = cx - tw * 0.5; gfx_y = cy + 24;
+  gfx_drawstr(#cstr);
 ) : (
   gfx_set(0.40, 0.44, 0.42, 1);
   gfx_x = cx - 8; gfx_y = cy - 18;
   gfx_drawstr("-");
 );
 
-// IN / OUT slim vertical meters
+// IN / OUT vertical meters
 mx_l = cx - 106; mx_r = cx + 96;
-mt = 52; mh = 118;
+mt = 78; mh = 144;
 gfx_set(0.08, 0.095, 0.09, 1);
 gfx_rect(mx_l, mt, 10, mh);
 gfx_rect(mx_r, mt, 10, mh);
@@ -904,8 +1195,68 @@ gfx_rect(mx_l + 1, mt + mh - in_h, 8, in_h);
 gfx_set(0.52, 0.66, 0.61, 1);
 gfx_rect(mx_r + 1, mt + mh - out_h, 8, out_h);
 
-// Interactive 12-note scale mask bar at bottom
-ky = gfx_h - 48;
+// ---- RIGHT PANEL: CORRECTION ON + % + FORMANT ----
+draw_toggle_btn(584, 64, 62, 22, slider16 > 0.5 ? "ON" : "OFF", slider16 > 0.5) ? (
+  slider16 = slider16 > 0.5 ? 0 : 1;
+  slider_automate(slider16);
+  sync_params();
+);
+
+gfx_setfont(2, "Arial", 10, 'b');
+gfx_set(0.76, 0.80, 0.78, 1);
+gfx_x = 656; gfx_y = 69;
+gfx_drawstr("CORRECTION");
+
+sprintf(#s_cor, "%d%%", floor(slider17 + 0.5));
+new_v = draw_knob(5, 659, 134, 30, slider17, 1, 100, 100, 1, "", #s_cor, slider16 > 0.5);
+abs(new_v - slider17) > 0.001 ? (
+  slider17 = new_v;
+  slider_automate(slider17);
+  sync_params();
+);
+
+draw_toggle_btn(584, 206, 150, 26, slider23 > 0.5 ? "FORMANT: Corrected" : "FORMANT: Non-Corr", slider23 > 0.5) ? (
+  slider23 = slider23 > 0.5 ? 0 : 1;
+  slider_automate(slider23);
+  sync_params();
+);
+
+// ---- ROW 2: SECONDARY INTERACTIVE KNOB STRIP ----
+ky2 = 304;
+sprintf(#s_flx, "%d%%", floor(slider5 + 0.5));
+new_v = draw_knob(6, 58, ky2, 18, slider5, 0, 100, 30, 1, "FLEX", #s_flx, 1);
+abs(new_v - slider5) > 0.001 ? ( slider5 = new_v; slider_automate(slider5); sync_params(); );
+
+sprintf(#s_hum, "%d%%", floor(slider4 + 0.5));
+new_v = draw_knob(7, 148, ky2, 18, slider4, 0, 100, 25, 1, "HUMAN", #s_hum, 1);
+abs(new_v - slider4) > 0.001 ? ( slider4 = new_v; slider_automate(slider4); sync_params(); );
+
+sprintf(#s_sib, "%d%%", floor(slider15 + 0.5));
+new_v = draw_knob(8, 238, ky2, 18, slider15, 0, 100, 85, 1, "SIB GUARD", #s_sib, 1);
+abs(new_v - slider15) > 0.001 ? ( slider15 = new_v; slider_automate(slider15); sync_params(); );
+
+sprintf(#s_gat, "%d dB", floor(slider10 + 0.5));
+new_v = draw_knob(9, 328, ky2, 18, slider10, -60, -10, -38, 1, "GATE", #s_gat, 1);
+abs(new_v - slider10) > 0.001 ? ( slider10 = new_v; slider_automate(slider10); sync_params(); );
+
+sprintf(#s_mix, "%d%%", floor(slider9 + 0.5));
+new_v = draw_knob(10, 418, ky2, 18, slider9, 0, 100, 100, 1, "MIX", #s_mix, 1);
+abs(new_v - slider9) > 0.001 ? ( slider9 = new_v; slider_automate(slider9); sync_params(); );
+
+sprintf(#s_trp, "%+d st", floor(slider8 + 0.5));
+new_v = draw_knob(11, 508, ky2, 18, slider8, -12, 12, 0, 1, "TRANS", #s_trp, 1);
+abs(new_v - slider8) > 0.001 ? ( slider8 = new_v; slider_automate(slider8); sync_params(); );
+
+sprintf(#s_ref, "%.1f", slider12);
+new_v = draw_knob(12, 598, ky2, 18, slider12, 415, 465, 440, 0.5, "REF Hz", #s_ref, 1);
+abs(new_v - slider12) > 0.001 ? ( slider12 = new_v; slider_automate(slider12); sync_params(); );
+
+sprintf(#s_out, "%+.1fdB", slider13);
+new_v = draw_knob(13, 692, ky2, 18, slider13, -12, 12, 0, 0.5, "OUT", #s_out, 1);
+abs(new_v - slider13) > 0.001 ? ( slider13 = new_v; slider_automate(slider13); sync_params(); );
+
+// ---- BOTTOM: INTERACTIVE 12-NOTE SCALE MASK BAR ----
+ky = gfx_h - 46;
 kh = 34;
 kw = (gfx_w - 28) / 12;
 ni = 0;
@@ -948,13 +1299,16 @@ export function generateReaperFxChain(
   const inputIdx = getInputTypeIndex(tuner.inputType);
   const transpose = Math.max(-12, Math.min(12, Math.round(tuner.transposeSemitones ?? 0)));
   const refHz = Math.max(415, Math.min(465, Number((tuner.referencePitchHz ?? 440).toFixed(1))));
+  const speedMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.retuneSpeedMs).toFixed(1))));
+  const transMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.noteTransitionMs ?? speedMs).toFixed(1))));
+  const vibDisp = Math.max(0, Math.min(200, Math.round(100 + (tuner.vibratoControlPercent ?? 0))));
   const sliders = [
     root,
     scaleIdx,
-    Math.round(tuner.retuneSpeedMs),
+    speedMs,
     Math.round(tuner.humanizePercent),
     Math.round(tuner.flexTunePercent),
-    Math.round(tuner.vibratoControlPercent),
+    vibDisp,
     tuner.vibratoRateHz.toFixed(1),
     transpose,
     Math.round(tuner.dryWetMix),
@@ -963,13 +1317,22 @@ export function generateReaperFxChain(
     refHz,
     tuner.outputGainDb.toFixed(1),
     tuner.bypass ? 1 : 0,
+    Math.round(tuner.sibilantGuard ?? 85),
+    tuner.correctionEnabled !== false ? 1 : 0,
+    Math.max(1, Math.min(100, Math.round(tuner.correctionPercent ?? 100))),
+    transMs,
+    Math.max(0, Math.min(100, Math.round(tuner.toleranceCents ?? 0))),
+    Math.max(0, Math.min(500, Math.round(tuner.toleranceTimeMs ?? 0))),
+    tuner.linkSpeedTransition ? 1 : 0,
+    tuner.vibratoEnabled !== false ? 1 : 0,
+    tuner.formantPreserve ? 1 : 0,
   ].join(' ');
 
   return `// REAPER FX Chain generated by VokalTune Studio
 // Requires VokalTune_AutoTune.jsfx placed in REAPER/Effects/
 REQUIRED_CHANNELS 2
 <JS "VokalTune_AutoTune.jsfx" "VokalTune Auto-Tune"
-  ${sliders} - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+  ${sliders} - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 >
 ${
   mastering.deEsserEnabled
@@ -1010,6 +1373,9 @@ export function generateReaperLuaScript(tuner: TunerSettings): string {
   const rootName = NOTE_NAMES_SHARP[tuner.rootNote] ?? 'C';
   const root = Math.max(0, Math.min(11, Math.round(tuner.rootNote)));
   const scaleIdx = getScaleIndex(tuner.scaleId);
+  const speedMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.retuneSpeedMs).toFixed(1))));
+  const transMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.noteTransitionMs ?? speedMs).toFixed(1))));
+  const vibDisp = Math.max(0, Math.min(200, Math.round(100 + (tuner.vibratoControlPercent ?? 0))));
 
   return `-- VokalTune Studio -> REAPER Auto-Setup Script (.lua)
 -- 1. Place VokalTune_AutoTune.jsfx in REAPER/Effects/
@@ -1034,13 +1400,22 @@ end
 if fxIndex >= 0 then
   reaper.TrackFX_SetParam(track, fxIndex, 0, ${root}) -- Key
   reaper.TrackFX_SetParam(track, fxIndex, 1, ${scaleIdx}) -- Scale
-  reaper.TrackFX_SetParam(track, fxIndex, 2, ${Math.round(tuner.retuneSpeedMs)}) -- Retune Speed ms
+  reaper.TrackFX_SetParam(track, fxIndex, 2, ${speedMs}) -- Speed ms
   reaper.TrackFX_SetParam(track, fxIndex, 3, ${Math.round(tuner.humanizePercent)}) -- Humanize %
   reaper.TrackFX_SetParam(track, fxIndex, 4, ${Math.round(tuner.flexTunePercent)}) -- Flex-Tune %
-  reaper.TrackFX_SetParam(track, fxIndex, 5, ${Math.round(tuner.vibratoControlPercent)}) -- Vibrato %
+  reaper.TrackFX_SetParam(track, fxIndex, 5, ${vibDisp}) -- Vibrato % (100=Natural)
   reaper.TrackFX_SetParam(track, fxIndex, 7, ${Math.round(tuner.transposeSemitones ?? 0)}) -- Transpose st
   reaper.TrackFX_SetParam(track, fxIndex, 8, ${Math.round(tuner.dryWetMix)}) -- Mix %
   reaper.TrackFX_SetParam(track, fxIndex, 9, ${Math.round(tuner.inputGateDb)}) -- Gate dB
+  reaper.TrackFX_SetParam(track, fxIndex, 14, ${Math.round(tuner.sibilantGuard ?? 85)}) -- Sibilant Guard %
+  reaper.TrackFX_SetParam(track, fxIndex, 15, ${tuner.correctionEnabled !== false ? 1 : 0}) -- Correction ON
+  reaper.TrackFX_SetParam(track, fxIndex, 16, ${Math.max(1, Math.min(100, Math.round(tuner.correctionPercent ?? 100)))}) -- Correction %
+  reaper.TrackFX_SetParam(track, fxIndex, 17, ${transMs}) -- Note Transition ms
+  reaper.TrackFX_SetParam(track, fxIndex, 18, ${Math.max(0, Math.min(100, Math.round(tuner.toleranceCents ?? 0)))}) -- Tolerance Cents
+  reaper.TrackFX_SetParam(track, fxIndex, 19, ${Math.max(0, Math.min(500, Math.round(tuner.toleranceTimeMs ?? 0)))}) -- Tolerance Time ms
+  reaper.TrackFX_SetParam(track, fxIndex, 20, ${tuner.linkSpeedTransition ? 1 : 0}) -- Link
+  reaper.TrackFX_SetParam(track, fxIndex, 21, ${tuner.vibratoEnabled !== false ? 1 : 0}) -- Vibrato ON
+  reaper.TrackFX_SetParam(track, fxIndex, 22, ${tuner.formantPreserve ? 1 : 0}) -- Formant Mode
   reaper.TrackFX_Show(track, fxIndex, 3) -- Open floating plugin UI
 else
   reaper.ShowMessageBox(

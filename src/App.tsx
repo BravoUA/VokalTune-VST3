@@ -76,6 +76,13 @@ const INITIAL_TUNER: TunerSettings = {
     { id: 'v3', enabled: false, degree: 4, gainDb: -6, pan: 0.78, delayMs: 18, detuneCents: 6, formantShiftSemitones: 0 },
     { id: 'v4', enabled: false, degree: -7, gainDb: -7, pan: 0, delayMs: 9, detuneCents: 0, formantShiftSemitones: -2 },
   ],
+  correctionEnabled: true,
+  correctionPercent: 100,
+  noteTransitionMs: 40,
+  toleranceCents: 0,
+  toleranceTimeMs: 0,
+  linkSpeedTransition: false,
+  vibratoEnabled: true,
 };
 
 const INITIAL_MASTERING: MasteringChainSettings = {

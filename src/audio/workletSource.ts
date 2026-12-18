@@ -764,15 +764,21 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
 
     this.settings = {
       bypass: false,
+      correctionEnabled: true,
+      correctionPercent: 100,
       inputType: 'alto_tenor',
       noteBitmask: 0x0fff,
       retuneSpeedMs: 18,
+      noteTransitionMs: 40,
+      toleranceCents: 0,
+      toleranceTimeMs: 0,
       humanizePercent: 25,
       flexTunePercent: 30,
       formantPreserve: true,
       formantShiftSemitones: 0,
       inputGateDb: -38,
       dryWetMix: 100,
+      vibratoEnabled: true,
       vibratoControlPercent: 0,
       vibratoRateHz: 5.5,
       vibratoOnsetMs: 180,
@@ -794,15 +800,21 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
       if (data.type === 'settings' && data.settings) {
         const s = data.settings;
         this.settings.bypass = !!s.bypass;
+        this.settings.correctionEnabled = s.correctionEnabled !== false;
+        this.settings.correctionPercent = Number.isFinite(s.correctionPercent) ? s.correctionPercent : 100;
         this.settings.inputType = s.inputType || 'alto_tenor';
         this.settings.noteBitmask = typeof s.noteBitmask === 'number' ? s.noteBitmask : 0x0fff;
         this.settings.retuneSpeedMs = Number.isFinite(s.retuneSpeedMs) ? s.retuneSpeedMs : 18;
+        this.settings.noteTransitionMs = Number.isFinite(s.noteTransitionMs) ? s.noteTransitionMs : this.settings.retuneSpeedMs;
+        this.settings.toleranceCents = Number.isFinite(s.toleranceCents) ? s.toleranceCents : 0;
+        this.settings.toleranceTimeMs = Number.isFinite(s.toleranceTimeMs) ? s.toleranceTimeMs : 0;
         this.settings.humanizePercent = Number.isFinite(s.humanizePercent) ? s.humanizePercent : 25;
         this.settings.flexTunePercent = Number.isFinite(s.flexTunePercent) ? s.flexTunePercent : 30;
         this.settings.formantPreserve = s.formantPreserve !== false;
         this.settings.formantShiftSemitones = Number.isFinite(s.formantShiftSemitones) ? s.formantShiftSemitones : 0;
         this.settings.inputGateDb = Number.isFinite(s.inputGateDb) ? s.inputGateDb : -38;
         this.settings.dryWetMix = Number.isFinite(s.dryWetMix) ? s.dryWetMix : 100;
+        this.settings.vibratoEnabled = s.vibratoEnabled !== false;
         this.settings.vibratoControlPercent = Number.isFinite(s.vibratoControlPercent) ? s.vibratoControlPercent : 0;
         this.settings.vibratoRateHz = Number.isFinite(s.vibratoRateHz) ? s.vibratoRateHz : 5.5;
         this.settings.vibratoOnsetMs = Number.isFinite(s.vibratoOnsetMs) ? s.vibratoOnsetMs : 180;
@@ -840,6 +852,7 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
       this.harmonySmoothedRatios[v] = 1;
     }
     this.lockedMidi = null; this.candidateMidi = null; this.candidateStreak = 0;
+    this.candidateHoldSec = 0; this.transitionTimerSec = 0;
     this.noteHoldSec = 0; this.slowMidi = 0; this.currentShiftSemis = 0;
     this.vibratoPhase = 0; this.hangoverFrames = 0;
     this.lastFreqHz = 0; this.lastPeriodSamples = this.sr / 220; this.lastMidiFloat = 0;
@@ -881,6 +894,7 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
         this.activeVoiced = true; this.activePeriod = this.lastPeriodSamples;
       } else {
         this.lockedMidi = null; this.candidateMidi = null; this.candidateStreak = 0;
+        this.candidateHoldSec = 0; this.transitionTimerSec = 0;
         this.noteHoldSec = 0; this.slowMidi = 0; this.hangoverFrames = 0;
         this.currentShiftSemis *= Math.exp(-dtSec / 0.018);
         totalShift = clamp(this.currentShiftSemis, -12, 12);
@@ -898,23 +912,31 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
         ? clamp(this.midiTargetNote, Math.round(detMidi) - 12, Math.round(detMidi) + 12)
         : snapMidiToBitmask(detMidi, s.noteBitmask);
 
+      const tolCents = Math.max(0, s.toleranceCents);
+      const tolTimeSec = Math.max(0, s.toleranceTimeMs * 0.001);
+      const speedMs = clamp(s.retuneSpeedMs, 0, 800);
+      const transMs = clamp(s.noteTransitionMs, 0, 800);
+
       if (this.lockedMidi === null) {
         this.lockedMidi = qMidi; this.candidateMidi = null; this.candidateStreak = 0;
+        this.candidateHoldSec = 0; this.transitionTimerSec = 0;
         this.noteHoldSec = 0; this.slowMidi = detMidi; this.currentShiftSemis *= 0.25;
       } else if (s.midiTargetEnabled && this.midiTargetNote !== null) {
+        if (qMidi !== this.lockedMidi) this.transitionTimerSec = Math.max(0, transMs * 0.001);
         this.lockedMidi = qMidi; this.noteHoldSec += dtSec;
       } else if (qMidi !== this.lockedMidi) {
-        const dist = Math.abs(detMidi - this.lockedMidi);
-        if (qMidi === this.candidateMidi) this.candidateStreak++;
-        else { this.candidateMidi = qMidi; this.candidateStreak = 1; }
-        if ((dist > 0.62 && this.candidateStreak >= 2) || dist > 1.15) {
-          const newDiff = qMidi - detMidi;
+        const distCents = Math.abs(detMidi - this.lockedMidi) * 100;
+        if (qMidi === this.candidateMidi) { this.candidateStreak++; this.candidateHoldSec += dtSec; }
+        else { this.candidateMidi = qMidi; this.candidateStreak = 1; this.candidateHoldSec = dtSec; }
+        const centsPass = tolCents <= 0 || distCents >= tolCents || distCents > 150;
+        const timePass = tolTimeSec <= 0 || this.candidateHoldSec >= tolTimeSec;
+        if (centsPass && timePass) {
           this.lockedMidi = qMidi; this.candidateMidi = null; this.candidateStreak = 0;
-          this.noteHoldSec = 0; this.slowMidi = detMidi;
-          if (s.retuneSpeedMs > 10 && this.currentShiftSemis * newDiff <= 0) this.currentShiftSemis *= 0.3;
+          this.candidateHoldSec = 0; this.noteHoldSec = 0; this.slowMidi = detMidi;
+          this.transitionTimerSec = Math.max(0, transMs * 0.001);
         } else this.noteHoldSec += dtSec;
       } else {
-        this.candidateMidi = null; this.candidateStreak = 0; this.noteHoldSec += dtSec;
+        this.candidateMidi = null; this.candidateStreak = 0; this.candidateHoldSec = 0; this.noteHoldSec += dtSec;
       }
 
       this.slowMidi += (detMidi - this.slowMidi) * (1 - Math.exp(-dtSec / 0.14));
@@ -922,8 +944,11 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
       const diffSemis = tgtMidi - detMidi;
       centErr = -diffSemis * 100;
 
+      const corrEnabled = s.correctionEnabled !== false;
+      const corrScale = corrEnabled ? clamp(s.correctionPercent * 0.01, 0, 1) : 0;
+
       const flex = clamp(s.flexTunePercent * 0.01, 0, 1);
-      let strength = 1;
+      let strength = corrScale;
       if (flex > 0.005) {
         const nd = clamp(Math.abs(diffSemis) / 0.5, 0, 1);
         strength *= 1 - flex * 0.65 * (nd * nd * (3 - 2 * nd));
@@ -934,11 +959,12 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
       }
 
       let targetShift = diffSemis * strength;
-      const vibPct = s.vibratoControlPercent;
+      const vibPct = s.vibratoEnabled !== false ? s.vibratoControlPercent : 0;
       let vibOffset = 0;
-      if (vibPct < -0.5) {
-        targetShift += (diffSemis - targetShift) * clamp(-vibPct * 0.01, 0, 1) * 0.85;
-      } else if (vibPct > 0.5) {
+      if (corrEnabled && vibPct < -0.5) {
+        const fullDiff = diffSemis * corrScale;
+        targetShift += (fullDiff - targetShift) * clamp(-vibPct * 0.01, 0, 1) * 0.85;
+      } else if (corrEnabled && vibPct > 0.5) {
         const addAmt = clamp(vibPct * 0.01, 0, 1);
         const onsetMs = Math.max(0, s.vibratoOnsetMs);
         const onsetGain = onsetMs <= 1 ? clamp(this.noteHoldSec / 0.04, 0, 1) : clamp((this.noteHoldSec * 1000 - onsetMs) / 220, 0, 1);
@@ -947,10 +973,17 @@ class VokalTunePitchProcessor extends AudioWorkletProcessor {
         vibOffset = Math.sin(this.vibratoPhase) * (addAmt * 0.45) * onsetGain;
       }
 
-      if (s.retuneSpeedMs <= 0.5 && vibPct >= 0) this.currentShiftSemis = targetShift;
-      else {
-        let tauSec = Math.max(0.002, s.retuneSpeedMs * 0.001);
-        if (vibPct < -0.5) tauSec = Math.max(0.002, tauSec * (1 - clamp(-vibPct * 0.01, 0, 1) * 0.88));
+      const inTrans = this.transitionTimerSec > 0;
+      const activeMs = inTrans ? transMs : speedMs;
+      if (inTrans) this.transitionTimerSec = Math.max(0, this.transitionTimerSec - dtSec);
+
+      if (!corrEnabled) {
+        this.currentShiftSemis *= Math.exp(-dtSec / 0.012);
+      } else if (activeMs <= 0.5 && vibPct >= 0) {
+        this.currentShiftSemis = targetShift;
+      } else {
+        let tauSec = Math.max(0.001, activeMs * 0.001);
+        if (vibPct < -0.5 && !inTrans) tauSec = Math.max(0.001, tauSec * (1 - clamp(-vibPct * 0.01, 0, 1) * 0.88));
         this.currentShiftSemis += (targetShift - this.currentShiftSemis) * (1 - Math.exp(-dtSec / tauSec));
       }
 

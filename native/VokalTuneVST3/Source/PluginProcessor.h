@@ -9,10 +9,11 @@ class VokalTuneAudioProcessor final : public juce::AudioProcessor
 #if JucePlugin_Enable_ARA
     , public juce::AudioProcessorARAExtension
 #endif
+    , private juce::AudioProcessorValueTreeState::Listener
 {
 public:
     VokalTuneAudioProcessor();
-    ~VokalTuneAudioProcessor() override = default;
+    ~VokalTuneAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -51,6 +52,8 @@ public:
     void applyFactoryPreset(int index);
 
 private:
+    void parameterChanged(const juce::String& parameterID, float newValue) override;
+
     vokaltune::VocalTunerEngine realtimeEngine_;
     vokaltune::AtomicTelemetry localTelemetry_;
     int currentProgram_ = 0;

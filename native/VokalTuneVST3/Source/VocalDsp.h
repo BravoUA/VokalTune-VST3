@@ -122,6 +122,15 @@ struct TunerParamsSnapshot {
     float harmonyMixPercent = 35.0f;
     int harmonyDegree1 = 2;  // +3rd diatonic
     int harmonyDegree2 = -2; // -3rd diatonic
+    // Waves Tune Real-Time-style precision controls
+    bool correctionEnabled = true;
+    float correctionPercent = 100.0f;
+    float noteTransitionMs = 40.0f;
+    float toleranceCents = 0.0f; // 0 = Off
+    float toleranceTimeMs = 0.0f; // 0 = Off
+    bool linkSpeedTransition = false;
+    bool vibratoEnabled = true;
+    bool qualityModeHq = false;
 };
 
 struct AtomicTunerParams {
@@ -149,6 +158,14 @@ struct AtomicTunerParams {
     std::atomic<float> harmonyMixPercent{35.0f};
     std::atomic<int> harmonyDegree1{2};
     std::atomic<int> harmonyDegree2{-2};
+    std::atomic<bool> correctionEnabled{true};
+    std::atomic<float> correctionPercent{100.0f};
+    std::atomic<float> noteTransitionMs{40.0f};
+    std::atomic<float> toleranceCents{0.0f};
+    std::atomic<float> toleranceTimeMs{0.0f};
+    std::atomic<bool> linkSpeedTransition{false};
+    std::atomic<bool> vibratoEnabled{true};
+    std::atomic<bool> qualityModeHq{false};
 
     void store(const TunerParamsSnapshot& s) noexcept {
         bypass.store(s.bypass, std::memory_order_relaxed);
@@ -175,6 +192,14 @@ struct AtomicTunerParams {
         harmonyMixPercent.store(s.harmonyMixPercent, std::memory_order_relaxed);
         harmonyDegree1.store(s.harmonyDegree1, std::memory_order_relaxed);
         harmonyDegree2.store(s.harmonyDegree2, std::memory_order_relaxed);
+        correctionEnabled.store(s.correctionEnabled, std::memory_order_relaxed);
+        correctionPercent.store(s.correctionPercent, std::memory_order_relaxed);
+        noteTransitionMs.store(s.noteTransitionMs, std::memory_order_relaxed);
+        toleranceCents.store(s.toleranceCents, std::memory_order_relaxed);
+        toleranceTimeMs.store(s.toleranceTimeMs, std::memory_order_relaxed);
+        linkSpeedTransition.store(s.linkSpeedTransition, std::memory_order_relaxed);
+        vibratoEnabled.store(s.vibratoEnabled, std::memory_order_relaxed);
+        qualityModeHq.store(s.qualityModeHq, std::memory_order_relaxed);
     }
 
     TunerParamsSnapshot load() const noexcept {
@@ -203,6 +228,14 @@ struct AtomicTunerParams {
         s.harmonyMixPercent = harmonyMixPercent.load(std::memory_order_relaxed);
         s.harmonyDegree1 = harmonyDegree1.load(std::memory_order_relaxed);
         s.harmonyDegree2 = harmonyDegree2.load(std::memory_order_relaxed);
+        s.correctionEnabled = correctionEnabled.load(std::memory_order_relaxed);
+        s.correctionPercent = correctionPercent.load(std::memory_order_relaxed);
+        s.noteTransitionMs = noteTransitionMs.load(std::memory_order_relaxed);
+        s.toleranceCents = toleranceCents.load(std::memory_order_relaxed);
+        s.toleranceTimeMs = toleranceTimeMs.load(std::memory_order_relaxed);
+        s.linkSpeedTransition = linkSpeedTransition.load(std::memory_order_relaxed);
+        s.vibratoEnabled = vibratoEnabled.load(std::memory_order_relaxed);
+        s.qualityModeHq = qualityModeHq.load(std::memory_order_relaxed);
         return s;
     }
 };
@@ -1453,6 +1486,8 @@ public:
         lockedTargetMidi_ = -1;
         candidateMidi_ = -1;
         candidateStreak_ = 0;
+        candidateHoldSec_ = 0.0f;
+        transitionTimerSec_ = 0.0f;
         hangoverFrames_ = 0;
         noteHoldSec_ = 0.0f;
         vibratoPhase_ = 0.0;
@@ -1530,12 +1565,15 @@ public:
             }
 
             float synthVibSemitones = 0.0f;
-            if (activeVoiced_ && params.vibratoControlPercent > 0.5f) {
+            const float effectiveVibCtrl = (params.correctionEnabled && params.vibratoEnabled)
+                ? params.vibratoControlPercent
+                : 0.0f;
+            if (activeVoiced_ && effectiveVibCtrl > 0.5f) {
                 const float onsetMs = std::max(0.0f, params.vibratoOnsetMs);
                 const float onsetRamp = onsetMs <= 1.0f
                     ? std::clamp(noteHoldSec_ / 0.04f, 0.0f, 1.0f)
                     : std::clamp((noteHoldSec_ * 1000.0f - onsetMs) / 220.0f, 0.0f, 1.0f);
-                const float depthSemis = (std::min(100.0f, params.vibratoControlPercent) * 0.01f) * 0.45f * onsetRamp;
+                const float depthSemis = (std::min(100.0f, effectiveVibCtrl) * 0.01f) * 0.45f * onsetRamp;
                 vibratoPhase_ += kTwoPi * std::clamp(static_cast<double>(params.vibratoRateHz), 3.0, 9.0) / sr_;
                 if (vibratoPhase_ >= kTwoPi) vibratoPhase_ -= kTwoPi;
                 synthVibSemitones = static_cast<float>(std::sin(vibratoPhase_)) * depthSemis;
@@ -1620,6 +1658,8 @@ private:
             lockedTargetMidi_ = -1;
             candidateMidi_ = -1;
             candidateStreak_ = 0;
+            candidateHoldSec_ = 0.0f;
+            transitionTimerSec_ = 0.0f;
             hangoverFrames_ = 0;
             noteHoldSec_ = 0.0f;
             slowMidi_ = 0.0f;
@@ -1649,36 +1689,51 @@ private:
             lockedTargetMidi_ = qMidi;
             candidateMidi_ = -1;
             candidateStreak_ = 0;
+            candidateHoldSec_ = 0.0f;
+            transitionTimerSec_ = 0.0f;
             noteHoldSec_ = 0.0f;
             slowMidi_ = rawMidi;
             currentShiftSemis_ *= 0.25f;
         } else if (params.midiTargetEnabled && midiOverride > 0) {
-            lockedTargetMidi_ = qMidi;
-            noteHoldSec_ += hopSec;
-        } else if (qMidi != lockedTargetMidi_) {
-            const float dist = std::fabs(rawMidi - static_cast<float>(lockedTargetMidi_));
-            if (qMidi == candidateMidi_) {
-                ++candidateStreak_;
-            } else {
-                candidateMidi_ = qMidi;
-                candidateStreak_ = 1;
-            }
-            if ((dist > 0.62f && candidateStreak_ >= 2) || dist > 1.15f) {
-                const float newDiff = static_cast<float>(qMidi) - rawMidi;
+            if (qMidi != lockedTargetMidi_) {
                 lockedTargetMidi_ = qMidi;
                 candidateMidi_ = -1;
                 candidateStreak_ = 0;
+                candidateHoldSec_ = 0.0f;
+                noteHoldSec_ = 0.0f;
+                transitionTimerSec_ = std::max(0.0f, params.noteTransitionMs * 0.001f);
+            } else {
+                noteHoldSec_ += hopSec;
+            }
+        } else if (qMidi != lockedTargetMidi_) {
+            const float distCents = std::fabs(rawMidi - static_cast<float>(lockedTargetMidi_)) * 100.0f;
+            if (qMidi == candidateMidi_) {
+                ++candidateStreak_;
+                candidateHoldSec_ += hopSec;
+            } else {
+                candidateMidi_ = qMidi;
+                candidateStreak_ = 1;
+                candidateHoldSec_ = hopSec;
+            }
+            const float tolCents = std::max(0.0f, params.toleranceCents);
+            const float tolTimeSec = std::max(0.0f, params.toleranceTimeMs * 0.001f);
+            const bool centsPass = (tolCents <= 0.0f) || (distCents >= tolCents) || (distCents > 150.0f);
+            const bool timePass = (tolTimeSec <= 0.0f) || (candidateHoldSec_ >= tolTimeSec);
+            if (centsPass && timePass) {
+                lockedTargetMidi_ = qMidi;
+                candidateMidi_ = -1;
+                candidateStreak_ = 0;
+                candidateHoldSec_ = 0.0f;
                 noteHoldSec_ = 0.0f;
                 slowMidi_ = rawMidi;
-                if (params.retuneSpeedMs > 10.0f && currentShiftSemis_ * newDiff <= 0.0f) {
-                    currentShiftSemis_ *= 0.3f;
-                }
+                transitionTimerSec_ = std::max(0.0f, params.noteTransitionMs * 0.001f);
             } else {
                 noteHoldSec_ += hopSec;
             }
         } else {
             candidateMidi_ = -1;
             candidateStreak_ = 0;
+            candidateHoldSec_ = 0.0f;
             noteHoldSec_ += hopSec;
         }
 
@@ -1689,37 +1744,56 @@ private:
         const float diffSemis = static_cast<float>(targetNote) - rawMidi;
         const float centErr = -diffSemis * 100.0f;
 
-        // Continuous Flex-Tune (smoothstep)
-        const float flex = std::clamp(params.flexTunePercent * 0.01f, 0.0f, 1.0f);
-        float strength = 1.0f;
-        if (flex > 0.005f) {
-            const float nd = std::clamp(std::fabs(diffSemis) / 0.5f, 0.0f, 1.0f);
-            strength *= 1.0f - flex * 0.65f * (nd * nd * (3.0f - 2.0f * nd));
-        }
-
-        // Continuous Humanize (softens retune on sustained notes after 150 ms)
-        const float humanize = std::clamp(params.humanizePercent * 0.01f, 0.0f, 1.0f);
-        if (humanize > 0.005f && noteHoldSec_ > 0.15f) {
-            const float hold = std::clamp((noteHoldSec_ - 0.15f) / 0.45f, 0.0f, 1.0f);
-            strength *= 1.0f - humanize * 0.55f * hold;
-        }
-
-        float targetShift = diffSemis * strength;
-        if (params.vibratoControlPercent < -0.5f) {
-            const float suppress = std::clamp(-params.vibratoControlPercent * 0.01f, 0.0f, 1.0f);
-            targetShift += (diffSemis - targetShift) * suppress * 0.85f;
-        }
-
-        if (params.retuneSpeedMs <= 0.5f && params.vibratoControlPercent >= 0.0f) {
-            currentShiftSemis_ = targetShift;
+        if (!params.correctionEnabled) {
+            const float releaseAlpha = 1.0f - std::exp(-hopSec / 0.012f);
+            currentShiftSemis_ += releaseAlpha * (0.0f - currentShiftSemis_);
+            if (std::fabs(currentShiftSemis_) < 1.0e-4f) currentShiftSemis_ = 0.0f;
+            transitionTimerSec_ = 0.0f;
         } else {
-            float tauSec = std::max(0.002f, params.retuneSpeedMs * 0.001f);
-            if (params.vibratoControlPercent < -0.5f) {
-                const float suppress = std::clamp(-params.vibratoControlPercent * 0.01f, 0.0f, 1.0f);
-                tauSec = std::max(0.002f, tauSec * (1.0f - suppress * 0.88f));
+            // Correction amount (1..100%)
+            const float correctionStrength = std::clamp(params.correctionPercent * 0.01f, 0.01f, 1.0f);
+            float strength = correctionStrength;
+
+            // Continuous Flex-Tune (smoothstep)
+            const float flex = std::clamp(params.flexTunePercent * 0.01f, 0.0f, 1.0f);
+            if (flex > 0.005f) {
+                const float nd = std::clamp(std::fabs(diffSemis) / 0.5f, 0.0f, 1.0f);
+                strength *= 1.0f - flex * 0.65f * (nd * nd * (3.0f - 2.0f * nd));
             }
-            const float alpha = 1.0f - std::exp(-hopSec / tauSec);
-            currentShiftSemis_ += alpha * (targetShift - currentShiftSemis_);
+
+            // Continuous Humanize (softens retune on sustained notes after 150 ms)
+            const float humanize = std::clamp(params.humanizePercent * 0.01f, 0.0f, 1.0f);
+            if (humanize > 0.005f && noteHoldSec_ > 0.15f) {
+                const float hold = std::clamp((noteHoldSec_ - 0.15f) / 0.45f, 0.0f, 1.0f);
+                strength *= 1.0f - humanize * 0.55f * hold;
+            }
+
+            float targetShift = diffSemis * strength;
+            const float effVib = params.vibratoEnabled ? params.vibratoControlPercent : 0.0f;
+            if (effVib < -0.5f) {
+                const float suppress = std::clamp(-effVib * 0.01f, 0.0f, 1.0f);
+                targetShift += (diffSemis - targetShift) * suppress * 0.85f;
+            }
+
+            // Independent Note Transition glide right after note switches; Retune Speed for attack & sustain
+            const bool inTransition = transitionTimerSec_ > 0.0f;
+            float activeMs = inTransition ? std::max(0.1f, params.noteTransitionMs)
+                                          : std::max(0.0f, params.retuneSpeedMs);
+            if (inTransition) {
+                transitionTimerSec_ = std::max(0.0f, transitionTimerSec_ - hopSec);
+            }
+
+            if (activeMs <= 0.15f && effVib >= 0.0f && !inTransition) {
+                currentShiftSemis_ = targetShift;
+            } else {
+                float tauSec = std::max(0.0001f, activeMs * 0.001f);
+                if (effVib < -0.5f) {
+                    const float suppress = std::clamp(-effVib * 0.01f, 0.0f, 1.0f);
+                    tauSec = std::max(0.0001f, tauSec * (1.0f - suppress * 0.88f));
+                }
+                const float alpha = 1.0f - std::exp(-hopSec / tauSec);
+                currentShiftSemis_ += alpha * (targetShift - currentShiftSemis_);
+            }
         }
 
         const float shiftSemis = std::clamp(
@@ -1776,6 +1850,8 @@ private:
     int lockedTargetMidi_ = -1;
     int candidateMidi_ = -1;
     int candidateStreak_ = 0;
+    float candidateHoldSec_ = 0.0f;
+    float transitionTimerSec_ = 0.0f;
     int hangoverFrames_ = 0;
     float noteHoldSec_ = 0.0f;
     double vibratoPhase_ = 0.0;

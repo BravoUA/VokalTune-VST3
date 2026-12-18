@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "DefaultPreset.h"
 #include "PluginParameters.h"
 
 #include <cmath>
@@ -29,8 +30,10 @@ findPrimaryAraTargets(VokalTuneAudioProcessor& proc) {
 //==============================================================================
 VokalTuneAudioProcessorEditor::LabeledKnob::LabeledKnob(
     const juce::String& titleText, const juce::String& suffixText,
-    bool large, vokaltune::VokalTuneLookAndFeel& lf)
-    : title(titleText), suffix(suffixText), isLarge(large), lookAndFeelRef(lf) {
+    bool large, vokaltune::VokalTuneLookAndFeel& lf,
+    std::function<juce::String(double)> customFormatter)
+    : title(titleText), suffix(suffixText), isLarge(large),
+      lookAndFeelRef(lf), formatter(std::move(customFormatter)) {
     slider.setSliderStyle(juce::Slider::RotaryVerticalDrag);
     slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     slider.setRotaryParameters(juce::MathConstants<float>::pi * 1.25f,
@@ -41,8 +44,8 @@ VokalTuneAudioProcessorEditor::LabeledKnob::LabeledKnob(
 
 void VokalTuneAudioProcessorEditor::LabeledKnob::resized() {
     auto r = getLocalBounds();
-    r.removeFromTop(18);
-    r.removeFromBottom(18);
+    r.removeFromTop(16);
+    r.removeFromBottom(16);
     const int side = juce::jmin(r.getWidth(), r.getHeight());
     slider.setBounds(r.withSizeKeepingCentre(side, side));
 }
@@ -52,31 +55,38 @@ void VokalTuneAudioProcessorEditor::LabeledKnob::paint(juce::Graphics& g) {
     auto r = getLocalBounds();
 
     g.setColour(pal.textMuted);
-    g.setFont(juce::Font(juce::FontOptions(isLarge ? 12.0f : 11.0f, juce::Font::plain)));
-    g.drawText(title, r.removeFromTop(18), juce::Justification::centred, true);
+    g.setFont(juce::Font(juce::FontOptions(isLarge ? 11.0f : 9.8f, juce::Font::bold)));
+    g.drawText(title, r.removeFromTop(16), juce::Justification::centred, true);
 
     const double v = slider.getValue();
-    const bool showSign = slider.getMinimum() < -0.01 && v > 0.01;
-    const int decimals = (slider.getInterval() > 0.0 && slider.getInterval() < 0.99) ? 1 : 0;
-    juce::String valStr = (showSign ? "+" : "") + juce::String(v, decimals) + suffix;
+    juce::String valStr;
+    if (formatter) {
+        valStr = formatter(v);
+    } else {
+        const bool showSign = slider.getMinimum() < -0.01 && v > 0.01;
+        const int decimals = (slider.getInterval() > 0.0 && slider.getInterval() < 0.99) ? 1 : 0;
+        valStr = (showSign ? "+" : "") + juce::String(v, decimals) + suffix;
+    }
 
     g.setColour(pal.text);
     g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(),
-                                           isLarge ? 12.0f : 10.5f, juce::Font::bold)));
-    g.drawText(valStr, r.removeFromBottom(18), juce::Justification::centred, true);
+                                           isLarge ? 11.0f : 9.8f, juce::Font::bold)));
+    g.drawText(valStr, r.removeFromBottom(16), juce::Justification::centred, true);
 }
 
 //==============================================================================
 // CircularPitchDial
 //==============================================================================
 void VokalTuneAudioProcessorEditor::CircularPitchDial::update(
-    bool voiced, int targetMidi, float centErr, float inDb, float outDb, bool bypassed) {
+    bool voiced, int targetMidi, float centErr, float inDb, float outDb,
+    bool bypassed, bool correctionOff) {
     voiced_ = voiced;
     targetMidi_ = targetMidi;
     centErr_ = centErr;
     inDb_ = inDb;
     outDb_ = outDb;
     bypassed_ = bypassed;
+    correctionOff_ = correctionOff;
     repaint();
 }
 
@@ -84,11 +94,10 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
     const auto& pal = lf_.palette();
     auto bounds = getLocalBounds().toFloat().reduced(2.0f);
 
-    // Flanking vertical IN / OUT meters
-    const float meterW = 14.0f;
+    const float meterW = 13.0f;
     auto drawMeter = [&](juce::Rectangle<float> area, float db, const char* label, juce::Colour fill) {
         g.setColour(pal.textMuted);
-        g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 9.5f, juce::Font::bold)));
+        g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 9.0f, juce::Font::bold)));
         g.drawText(label, area.removeFromTop(14.0f), juce::Justification::centred);
 
         auto track = area.reduced(2.0f, 4.0f);
@@ -106,13 +115,12 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
         }
     };
 
-    auto leftArea = bounds.removeFromLeft(meterW + 10.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
-    auto rightArea = bounds.removeFromRight(meterW + 10.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
+    auto leftArea = bounds.removeFromLeft(meterW + 8.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
+    auto rightArea = bounds.removeFromRight(meterW + 8.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
     drawMeter(leftArea, inDb_, "IN", pal.secondary);
-    drawMeter(rightArea, outDb_, "OUT", bypassed_ ? pal.secondary : pal.accent);
+    drawMeter(rightArea, outDb_, "OUT", (bypassed_ || correctionOff_) ? pal.secondary : pal.accent);
 
-    // Central recessed matte dark dial
-    const float diam = juce::jmin(bounds.getWidth(), bounds.getHeight()) - 8.0f;
+    const float diam = juce::jmin(bounds.getWidth(), bounds.getHeight()) - 6.0f;
     auto dial = bounds.withSizeKeepingCentre(diam, diam);
     const float cx = dial.getCentreX();
     const float cy = dial.getCentreY();
@@ -123,7 +131,6 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
     g.setColour(juce::Colour(0xFF323936));
     g.drawEllipse(dial, 2.0f);
 
-    // 48-segment -100..+100 cent arc
     constexpr int kSegs = 48;
     const float startA = juce::MathConstants<float>::pi * 1.22f;
     const float endA = juce::MathConstants<float>::pi * 2.78f;
@@ -141,28 +148,27 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
 
         juce::Colour c(0xFF2B312F);
         if (isCenter) c = voiced_ ? juce::Colour(0xFFE4E7E5) : juce::Colour(0xFF56605C);
-        else if (lit) c = bypassed_ ? juce::Colour(0xFFC5A37A)
-                                    : (std::abs(i - centerIdx) <= 3 ? juce::Colour(0xFF9EBFAF) : juce::Colour(0xFF84A89B));
+        else if (lit) c = (bypassed_ || correctionOff_) ? juce::Colour(0xFFC5A37A)
+                                                        : (std::abs(i - centerIdx) <= 3 ? juce::Colour(0xFF9EBFAF) : juce::Colour(0xFF84A89B));
 
         const float rIn = r * (isCenter ? 0.68f : 0.74f);
         const float rOut = r * 0.89f;
         g.setColour(c);
-        g.drawLine(cx + sinA * rIn, cy + cosA * rIn, cx + sinA * rOut, cy + cosA * rOut, isCenter ? 2.4f : 1.8f);
+        g.drawLine(cx + sinA * rIn, cy + cosA * rIn, cx + sinA * rOut, cy + cosA * rOut, isCenter ? 2.2f : 1.7f);
     }
 
-    // Note readout
     const juce::String noteStr = voiced_ ? vokaltune::params::midiToNoteLabel(targetMidi_) : "--";
-    g.setColour(voiced_ ? (bypassed_ ? juce::Colour(0xFFC5A37A) : juce::Colour(0xFF9EBFAF))
+    g.setColour(voiced_ ? ((bypassed_ || correctionOff_) ? juce::Colour(0xFFC5A37A) : juce::Colour(0xFF9EBFAF))
                         : juce::Colour(0xFF5A635F));
-    g.setFont(juce::Font(juce::FontOptions(r * 0.46f, juce::Font::bold)));
-    g.drawText(noteStr, dial.withHeight(r * 0.9f).withCentre({cx, cy - r * 0.04f}), juce::Justification::centred);
+    g.setFont(juce::Font(juce::FontOptions(r * 0.45f, juce::Font::bold)));
+    g.drawText(noteStr, dial.withHeight(r * 0.88f).withCentre({cx, cy - r * 0.04f}), juce::Justification::centred);
 
-    // Cent error readout
     const juce::String centStr = bypassed_
         ? "BYPASS"
-        : (voiced_ ? ((centErr_ > 0.05f ? "+" : "") + juce::String(centErr_, 1) + " c") : "READY");
+        : (correctionOff_ ? "CORR OFF"
+                          : (voiced_ ? ((centErr_ > 0.05f ? "+" : "") + juce::String(centErr_, 1) + " c") : "READY"));
     g.setColour(juce::Colour(0xFF98A19C));
-    g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 11.5f, juce::Font::bold)));
+    g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 10.5f, juce::Font::bold)));
     g.drawText(centStr, juce::Rectangle<float>(cx - 48.0f, cy + r * 0.34f, 96.0f, 18.0f), juce::Justification::centred);
 }
 
@@ -187,7 +193,7 @@ bool VokalTuneAudioProcessorEditor::PianoScaleBar::isBlackKey(int pc) noexcept {
 }
 
 juce::Rectangle<float> VokalTuneAudioProcessorEditor::PianoScaleBar::getKeyRect(int midiNote) const {
-    constexpr int kWhiteCount = 28; // 4 octaves * 7
+    constexpr int kWhiteCount = 28;
     const float w = static_cast<float>(getWidth()) / static_cast<float>(kWhiteCount);
     const float h = static_cast<float>(getHeight());
     const float stripH = 12.0f;
@@ -212,7 +218,6 @@ void VokalTuneAudioProcessorEditor::PianoScaleBar::paint(juce::Graphics& g) {
     const int rangeMin = (rangeIdx_ == 0) ? 38 : (rangeIdx_ == 2 ? 53 : 45);
     const int rangeMax = (rangeIdx_ == 0) ? 67 : (rangeIdx_ == 2 ? 83 : 76);
 
-    // Draw white keys first
     for (int m = kStartMidi; m < kStartMidi + kNumKeys; ++m) {
         const int pc = vokaltune::wrapPitchClass(m);
         if (isBlackKey(pc)) continue;
@@ -221,7 +226,6 @@ void VokalTuneAudioProcessorEditor::PianoScaleBar::paint(juce::Graphics& g) {
         const bool inRange = (m >= rangeMin && m <= rangeMax);
         auto r = getKeyRect(m);
 
-        // Top scale strip indicator
         g.setColour(enabled ? (pc == rootNote_ ? pal.secondary : pal.accent) : juce::Colour(0xFF232826));
         g.fillRect(r.getX() + 1.0f, 2.0f, r.getWidth() - 2.0f, 7.0f);
 
@@ -240,7 +244,6 @@ void VokalTuneAudioProcessorEditor::PianoScaleBar::paint(juce::Graphics& g) {
         }
     }
 
-    // Draw black keys on top
     for (int m = kStartMidi; m < kStartMidi + kNumKeys; ++m) {
         const int pc = vokaltune::wrapPitchClass(m);
         if (!isBlackKey(pc)) continue;
@@ -261,7 +264,6 @@ void VokalTuneAudioProcessorEditor::PianoScaleBar::paint(juce::Graphics& g) {
 void VokalTuneAudioProcessorEditor::PianoScaleBar::mouseDown(const juce::MouseEvent& e) {
     const auto pt = e.position;
     int hitMidi = -1;
-    // Check black keys first
     for (int m = kStartMidi; m < kStartMidi + kNumKeys; ++m) {
         if (isBlackKey(vokaltune::wrapPitchClass(m)) && getKeyRect(m).contains(pt)) {
             hitMidi = m;
@@ -380,7 +382,6 @@ void VokalTuneAudioProcessorEditor::AraPitchGraphView::paint(juce::Graphics& g) 
     const float leftPad = 42.0f;
     const auto snap = vokaltune::params::readSnapshot(proc_.apvts);
 
-    // Semitone lanes
     for (int m = static_cast<int>(std::floor(minMidi_)); m <= static_cast<int>(std::ceil(maxMidi_)); ++m) {
         const float yTop = midiToY(static_cast<float>(m) + 0.5f);
         const float yBot = midiToY(static_cast<float>(m) - 0.5f);
@@ -424,7 +425,6 @@ void VokalTuneAudioProcessorEditor::AraPitchGraphView::paint(juce::Graphics& g) 
         return;
     }
 
-    // Raw pitch contour (muted ochre)
     juce::Path rawPath;
     bool started = false;
     const size_t stride = std::max<size_t>(1, cachedAnalysis_->frames.size() / 900);
@@ -495,7 +495,7 @@ void VokalTuneAudioProcessorEditor::AraPitchGraphView::mouseDrag(const juce::Mou
     if (mod == nullptr) return;
     const float deltaMidi = yToMidi(e.position.y) - yToMidi(dragStartY_);
     float next = dragStartOffset_ + deltaMidi;
-    if (!e.mods.isShiftDown()) next = std::round(next); // Snap to semitones unless Shift held
+    if (!e.mods.isShiftDown()) next = std::round(next);
     mod->setNoteOffset(draggedNote_, next, true);
     repaint();
 #else
@@ -544,16 +544,26 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
       processor_(p) {
     setLookAndFeel(&lookAndFeel_);
 
-    // Top bar
+    // Row 1: Top bar
     brandLabel_.setText("VOKALTUNE  VST3 / ARA2", juce::dontSendNotification);
     brandLabel_.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
     brandLabel_.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(brandLabel_);
 
     modeBadge_.setText(processor_.hasAraBinding() ? "ARA2 ACTIVE" : "VST3 REAL-TIME", juce::dontSendNotification);
-    modeBadge_.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 10.5f, juce::Font::bold)));
+    modeBadge_.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 10.0f, juce::Font::bold)));
     modeBadge_.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(modeBadge_);
+
+    qualityButton_.setClickingTogglesState(true);
+    addAndMakeVisible(qualityButton_);
+    qualityAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kQualityMode, qualityButton_);
+
+    midiTargetButton_.setClickingTogglesState(true);
+    addAndMakeVisible(midiTargetButton_);
+    midiTargetAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kMidiTarget, midiTargetButton_);
 
     themeButton_.onClick = [this] {
         lookAndFeel_.setDarkMode(!lookAndFeel_.isDark());
@@ -564,15 +574,13 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
     addAndMakeVisible(themeButton_);
 
     bypassButton_.setClickingTogglesState(true);
-    bypassButton_.onStateChange = [this] {
-        bypassButton_.setButtonText(bypassButton_.getToggleState() ? "Bypassed" : "Active");
-    };
     addAndMakeVisible(bypassButton_);
     bypassAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         processor_.apvts, vokaltune::params::kBypass, bypassButton_);
 
-    // Row 2 controls
+    // Row 2: Key/Scale, Preset OLED, Mini knobs
     gateKnob_ = std::make_unique<LabeledKnob>("Gate", " dB", false, lookAndFeel_);
+    gateKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kInputGateDb);
     addAndMakeVisible(*gateKnob_);
     gateAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor_.apvts, vokaltune::params::kInputGate, gateKnob_->slider);
@@ -624,64 +632,219 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
     addAndMakeVisible(autoModeButton_);
     addAndMakeVisible(graphModeButton_);
 
-    formantKnob_ = std::make_unique<LabeledKnob>("Formant", " st", false, lookAndFeel_);
+    formantShiftKnob_ = std::make_unique<LabeledKnob>("Formant", " st", false, lookAndFeel_);
+    formantShiftKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kFormantShiftSemitones);
     transposeKnob_ = std::make_unique<LabeledKnob>("Transp.", " st", false, lookAndFeel_);
+    transposeKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kTransposeSemitones);
     refHzKnob_ = std::make_unique<LabeledKnob>("Ref Hz", " Hz", false, lookAndFeel_);
+    refHzKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kReferencePitchHz);
     mixKnob_ = std::make_unique<LabeledKnob>("Mix", "%", false, lookAndFeel_);
-    addAndMakeVisible(*formantKnob_);
+    mixKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kDryWetMix);
+    outputGainKnob_ = std::make_unique<LabeledKnob>("Out", " dB", false, lookAndFeel_);
+    outputGainKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kOutputGainDb);
+
+    addAndMakeVisible(*formantShiftKnob_);
     addAndMakeVisible(*transposeKnob_);
     addAndMakeVisible(*refHzKnob_);
     addAndMakeVisible(*mixKnob_);
+    addAndMakeVisible(*outputGainKnob_);
 
-    formantAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        processor_.apvts, vokaltune::params::kFormantShift, formantKnob_->slider);
+    formantShiftAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kFormantShift, formantShiftKnob_->slider);
     transposeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor_.apvts, vokaltune::params::kTranspose, transposeKnob_->slider);
     refHzAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor_.apvts, vokaltune::params::kReferenceHz, refHzKnob_->slider);
     mixAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor_.apvts, vokaltune::params::kDryWetMix, mixKnob_->slider);
+    outputGainAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kOutputGain, outputGainKnob_->slider);
 
-    // Row 3 main knobs & dial
-    retuneKnob_ = std::make_unique<LabeledKnob>("Retune Speed", " ms", true, lookAndFeel_);
-    flexKnob_ = std::make_unique<LabeledKnob>("Flex-Tune", "%", true, lookAndFeel_);
-    vibratoKnob_ = std::make_unique<LabeledKnob>("Natural Vibrato", "%", true, lookAndFeel_);
-    humanizeKnob_ = std::make_unique<LabeledKnob>("Humanize", "%", true, lookAndFeel_);
-    pitchDial_ = std::make_unique<CircularPitchDial>(lookAndFeel_);
+    // Row 3 Left Panel: SPEED, TOLERANCE (CENTS/TIME), NOTE TRANSITION, LINK, VIBRATO
+    auto fmtOff = [](const char* unit) {
+        return [unit](double v) {
+            return v < 0.5 ? juce::String("Off")
+                           : juce::String(static_cast<int>(std::lround(v))) + unit;
+        };
+    };
+
+    toleranceLabel_.setText("TOLERANCE", juce::dontSendNotification);
+    toleranceLabel_.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    toleranceLabel_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(toleranceLabel_);
+
+    retuneKnob_ = std::make_unique<LabeledKnob>("SPEED", " ms", true, lookAndFeel_);
+    retuneKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kRetuneSpeedMs);
+    tolCentsKnob_ = std::make_unique<LabeledKnob>("CENTS", " c", false, lookAndFeel_, fmtOff(" c"));
+    tolCentsKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kToleranceCents);
+    tolTimeKnob_ = std::make_unique<LabeledKnob>("TIME", " ms", false, lookAndFeel_, fmtOff(" ms"));
+    tolTimeKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kToleranceTimeMs);
+    noteTransitionKnob_ = std::make_unique<LabeledKnob>("TRANSITION", " ms", true, lookAndFeel_);
+    noteTransitionKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kNoteTransitionMs);
 
     addAndMakeVisible(*retuneKnob_);
-    addAndMakeVisible(*flexKnob_);
-    addAndMakeVisible(*vibratoKnob_);
-    addAndMakeVisible(*humanizeKnob_);
-    addAndMakeVisible(*pitchDial_);
+    addAndMakeVisible(*tolCentsKnob_);
+    addAndMakeVisible(*tolTimeKnob_);
+    addAndMakeVisible(*noteTransitionKnob_);
+
+    linkButton_.setClickingTogglesState(true);
+    addAndMakeVisible(linkButton_);
 
     retuneAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor_.apvts, vokaltune::params::kRetuneSpeed, retuneKnob_->slider);
-    flexAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        processor_.apvts, vokaltune::params::kFlexTune, flexKnob_->slider);
-    vibratoAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        processor_.apvts, vokaltune::params::kVibratoControl, vibratoKnob_->slider);
-    humanizeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        processor_.apvts, vokaltune::params::kHumanize, humanizeKnob_->slider);
+    tolCentsAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kToleranceCents, tolCentsKnob_->slider);
+    tolTimeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kToleranceTime, tolTimeKnob_->slider);
+    noteTransitionAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kNoteTransition, noteTransitionKnob_->slider);
+    linkAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kLinkSpeedTransition, linkButton_);
 
+    retuneKnob_->slider.onValueChange = [this] {
+        retuneKnob_->repaint();
+        if (!syncingLink_ && linkButton_.getToggleState()) {
+            syncingLink_ = true;
+            if (auto* p = processor_.apvts.getParameter(vokaltune::params::kNoteTransition)) {
+                p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(retuneKnob_->slider.getValue())));
+            }
+            syncingLink_ = false;
+        }
+    };
+    noteTransitionKnob_->slider.onValueChange = [this] {
+        noteTransitionKnob_->repaint();
+        if (!syncingLink_ && linkButton_.getToggleState()) {
+            syncingLink_ = true;
+            if (auto* p = processor_.apvts.getParameter(vokaltune::params::kRetuneSpeed)) {
+                p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(noteTransitionKnob_->slider.getValue())));
+            }
+            syncingLink_ = false;
+        }
+    };
+
+    vibratoLabel_.setText("VIBRATO", juce::dontSendNotification);
+    vibratoLabel_.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+    vibratoLabel_.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(vibratoLabel_);
+
+    vibratoOnButton_.setClickingTogglesState(true);
+    addAndMakeVisible(vibratoOnButton_);
+    vibratoOnAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kVibratoEnabled, vibratoOnButton_);
+
+    vibratoSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    vibratoSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    vibratoSlider_.setDoubleClickReturnValue(true, vokaltune::defaults::kVibratoControlPercent);
+    addAndMakeVisible(vibratoSlider_);
+    vibratoAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kVibratoControl, vibratoSlider_);
+
+    vibratoReadout_.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::bold)));
+    vibratoReadout_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(vibratoReadout_);
+
+    // Row 3 Center Dial
+    pitchDial_ = std::make_unique<CircularPitchDial>(lookAndFeel_);
+    addAndMakeVisible(*pitchDial_);
+
+    // Row 3 Right Panel: CORRECTION ON/OFF + 1-100%, FORMANT mode
+    correctionLabel_.setText("CORRECTION", juce::dontSendNotification);
+    correctionLabel_.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+    correctionLabel_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(correctionLabel_);
+
+    correctionOnButton_.setClickingTogglesState(true);
+    addAndMakeVisible(correctionOnButton_);
+    correctionOnAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kCorrectionEnabled, correctionOnButton_);
+
+    correctionReadout_.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::bold)));
+    correctionReadout_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(correctionReadout_);
+
+    correctionKnob_ = std::make_unique<LabeledKnob>("AMOUNT", "%", true, lookAndFeel_);
+    correctionKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kCorrectionPercent);
+    addAndMakeVisible(*correctionKnob_);
+    correctionAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kCorrectionPercent, correctionKnob_->slider);
+
+    formantModeLabel_.setText("FORMANT", juce::dontSendNotification);
+    formantModeLabel_.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    formantModeLabel_.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(formantModeLabel_);
+
+    formantModeButton_.setClickingTogglesState(true);
+    addAndMakeVisible(formantModeButton_);
+    formantModeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kFormantPreserve, formantModeButton_);
+
+    // Row 3 alternate: ARA Graph
     araGraph_ = std::make_unique<AraPitchGraphView>(processor_, lookAndFeel_);
     addChildComponent(*araGraph_);
     resetAraEditsButton_.onClick = [this] { araGraph_->resetAllEdits(); };
     addChildComponent(resetAraEditsButton_);
 
-    // Row 4 piano
-    statusLine_.setText("Click piano keys to toggle notes in scale  |  Drag notes in Graph (ARA) mode (Shift = fine)",
+    // Row 4: Expression & Harmony strip
+    flexKnob_ = std::make_unique<LabeledKnob>("Flex-Tune", "%", false, lookAndFeel_);
+    flexKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kFlexTunePercent);
+    humanizeKnob_ = std::make_unique<LabeledKnob>("Humanize", "%", false, lookAndFeel_);
+    humanizeKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kHumanizePercent);
+    sibilantGuardKnob_ = std::make_unique<LabeledKnob>("Sib Guard", "%", false, lookAndFeel_);
+    sibilantGuardKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kSibilantGuardPercent);
+    vibratoRateKnob_ = std::make_unique<LabeledKnob>("Vib Rate", " Hz", false, lookAndFeel_);
+    vibratoRateKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kVibratoRateHz);
+    vibratoOnsetKnob_ = std::make_unique<LabeledKnob>("Vib Onset", " ms", false, lookAndFeel_);
+    vibratoOnsetKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kVibratoOnsetMs);
+    harmonyMixKnob_ = std::make_unique<LabeledKnob>("H-Mix", "%", false, lookAndFeel_);
+    harmonyMixKnob_->slider.setDoubleClickReturnValue(true, vokaltune::defaults::kHarmonyMixPercent);
+
+    addAndMakeVisible(*flexKnob_);
+    addAndMakeVisible(*humanizeKnob_);
+    addAndMakeVisible(*sibilantGuardKnob_);
+    addAndMakeVisible(*vibratoRateKnob_);
+    addAndMakeVisible(*vibratoOnsetKnob_);
+    addAndMakeVisible(harmonyButton_);
+    addAndMakeVisible(*harmonyMixKnob_);
+    addAndMakeVisible(harmonyV1Box_);
+    addAndMakeVisible(harmonyV2Box_);
+
+    harmonyButton_.setClickingTogglesState(true);
+    harmonyV1Box_.addItemList(vokaltune::params::harmonyIntervalNames(), 1);
+    harmonyV2Box_.addItemList(vokaltune::params::harmonyIntervalNames(), 1);
+
+    flexAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kFlexTune, flexKnob_->slider);
+    humanizeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kHumanize, humanizeKnob_->slider);
+    sibilantGuardAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kSibilantGuard, sibilantGuardKnob_->slider);
+    vibratoRateAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kVibratoRate, vibratoRateKnob_->slider);
+    vibratoOnsetAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kVibratoOnset, vibratoOnsetKnob_->slider);
+    harmonyAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor_.apvts, vokaltune::params::kHarmonyEnabled, harmonyButton_);
+    harmonyMixAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor_.apvts, vokaltune::params::kHarmonyMix, harmonyMixKnob_->slider);
+    harmonyV1Att_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        processor_.apvts, vokaltune::params::kHarmonyDegree1, harmonyV1Box_);
+    harmonyV2Att_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        processor_.apvts, vokaltune::params::kHarmonyDegree2, harmonyV2Box_);
+
+    // Row 5: Piano
+    statusLine_.setText("Click piano keys to toggle scale notes  |  Double-click any knob to reset  |  Drag notes in Graph (ARA)",
                         juce::dontSendNotification);
-    statusLine_.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::plain)));
+    statusLine_.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::plain)));
     addAndMakeVisible(statusLine_);
 
     piano_ = std::make_unique<PianoScaleBar>(processor_.apvts, lookAndFeel_);
     addAndMakeVisible(*piano_);
 
     updateThemeColours();
-    setSize(980, 560);
+    updateToggleLabels();
+    setSize(1060, 648);
     setResizable(true, true);
-    setResizeLimits(820, 480, 1440, 820);
+    setResizeLimits(920, 560, 1520, 880);
     startTimerHz(30);
 }
 
@@ -695,10 +858,44 @@ void VokalTuneAudioProcessorEditor::updateThemeColours() {
     brandLabel_.setColour(juce::Label::textColourId, pal.text);
     modeBadge_.setColour(juce::Label::textColourId, processor_.hasAraBinding() ? pal.accent : pal.textMuted);
     statusLine_.setColour(juce::Label::textColourId, pal.textMuted);
+    toleranceLabel_.setColour(juce::Label::textColourId, pal.textMuted);
+    vibratoLabel_.setColour(juce::Label::textColourId, pal.textMuted);
+    correctionLabel_.setColour(juce::Label::textColourId, pal.textMuted);
+    formantModeLabel_.setColour(juce::Label::textColourId, pal.textMuted);
+
+    vibratoReadout_.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF141716));
+    vibratoReadout_.setColour(juce::Label::outlineColourId, pal.border);
+    vibratoReadout_.setColour(juce::Label::textColourId, juce::Colour(0xFFE4E7E5));
+    correctionReadout_.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF141716));
+    correctionReadout_.setColour(juce::Label::outlineColourId, pal.border);
+    correctionReadout_.setColour(juce::Label::textColourId, juce::Colour(0xFFE4E7E5));
+
+    vibratoSlider_.setColour(juce::Slider::backgroundColourId, pal.knobTrack);
+    vibratoSlider_.setColour(juce::Slider::trackColourId, pal.accent);
+    vibratoSlider_.setColour(juce::Slider::thumbColourId, juce::Colour(0xFFE4E7E5));
+
     presetBox_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xFF141716));
     presetBox_.setColour(juce::ComboBox::textColourId, juce::Colour(0xFF9EBFAF));
     presetBox_.setColour(juce::ComboBox::outlineColourId, juce::Colour(0xFF323936));
     lookAndFeelChanged();
+}
+
+void VokalTuneAudioProcessorEditor::updateToggleLabels() {
+    qualityButton_.setButtonText(qualityButton_.getToggleState() ? "HQ Mode" : "Low-Lat");
+    bypassButton_.setButtonText(bypassButton_.getToggleState() ? "Bypassed" : "Active");
+    vibratoOnButton_.setButtonText(vibratoOnButton_.getToggleState() ? "ON" : "OFF");
+    correctionOnButton_.setButtonText(correctionOnButton_.getToggleState() ? "ON" : "OFF");
+    formantModeButton_.setButtonText(formantModeButton_.getToggleState() ? "Corrected" : "Non-Corr");
+    harmonyButton_.setButtonText(harmonyButton_.getToggleState() ? "Harmony ON" : "Harmony Off");
+
+    const int vibPct = static_cast<int>(std::lround(vibratoSlider_.getValue() + 100.0));
+    vibratoReadout_.setText(juce::String(vibPct) + "%", juce::dontSendNotification);
+    vibratoSlider_.setEnabled(vibratoOnButton_.getToggleState());
+    vibratoSlider_.setAlpha(vibratoOnButton_.getToggleState() ? 1.0f : 0.45f);
+
+    const int corrPct = static_cast<int>(std::lround(correctionKnob_->slider.getValue()));
+    correctionReadout_.setText(juce::String(corrPct) + "%", juce::dontSendNotification);
+    correctionKnob_->setAlpha(correctionOnButton_.getToggleState() ? 1.0f : 0.5f);
 }
 
 void VokalTuneAudioProcessorEditor::applyViewMode(bool graphMode) {
@@ -706,16 +903,30 @@ void VokalTuneAudioProcessorEditor::applyViewMode(bool graphMode) {
     autoModeButton_.setToggleState(!graphMode, juce::dontSendNotification);
     graphModeButton_.setToggleState(graphMode, juce::dontSendNotification);
 
-    retuneKnob_->setVisible(!graphMode);
-    flexKnob_->setVisible(!graphMode);
-    vibratoKnob_->setVisible(!graphMode);
-    humanizeKnob_->setVisible(!graphMode);
-    pitchDial_->setVisible(!graphMode);
+    const bool showAuto = !graphMode;
+    toleranceLabel_.setVisible(showAuto);
+    retuneKnob_->setVisible(showAuto);
+    tolCentsKnob_->setVisible(showAuto);
+    tolTimeKnob_->setVisible(showAuto);
+    noteTransitionKnob_->setVisible(showAuto);
+    linkButton_.setVisible(showAuto);
+    vibratoLabel_.setVisible(showAuto);
+    vibratoOnButton_.setVisible(showAuto);
+    vibratoSlider_.setVisible(showAuto);
+    vibratoReadout_.setVisible(showAuto);
+    pitchDial_->setVisible(showAuto);
+    correctionLabel_.setVisible(showAuto);
+    correctionOnButton_.setVisible(showAuto);
+    correctionReadout_.setVisible(showAuto);
+    correctionKnob_->setVisible(showAuto);
+    formantModeLabel_.setVisible(showAuto);
+    formantModeButton_.setVisible(showAuto);
 
     araGraph_->setVisible(graphMode);
     resetAraEditsButton_.setVisible(graphMode && processor_.hasAraBinding());
     if (graphMode) araGraph_->refreshFromAra();
     resized();
+    repaint();
 }
 
 void VokalTuneAudioProcessorEditor::runAutoKey() {
@@ -752,6 +963,8 @@ void VokalTuneAudioProcessorEditor::runAutoKey() {
 
 void VokalTuneAudioProcessorEditor::timerCallback() {
     processor_.syncParametersToAra();
+    updateToggleLabels();
+
     const auto& tel = processor_.getActiveTelemetry();
     const auto snap = vokaltune::params::readSnapshot(processor_.apvts);
 
@@ -761,7 +974,7 @@ void VokalTuneAudioProcessorEditor::timerCallback() {
     const float inDb = tel.inputLevelDb.load(std::memory_order_relaxed);
     const float outDb = tel.outputLevelDb.load(std::memory_order_relaxed);
 
-    pitchDial_->update(voiced, targetMidi, centErr, inDb, outDb, snap.bypass);
+    pitchDial_->update(voiced, targetMidi, centErr, inDb, outDb, snap.bypass, !snap.correctionEnabled);
     piano_->setLiveState(voiced ? targetMidi : 0, snap.rootNote, snap.inputType);
 
     if (graphMode_) {
@@ -784,12 +997,38 @@ void VokalTuneAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawHorizontalLine(44, 0.0f, static_cast<float>(getWidth()));
 
     // Row 2 control strip divider
-    g.drawHorizontalLine(132, 16.0f, static_cast<float>(getWidth() - 16));
+    g.drawHorizontalLine(128, 14.0f, static_cast<float>(getWidth() - 14));
+
+    if (!graphMode_) {
+        g.setColour(pal.border.withAlpha(0.55f));
+        if (!leftPanelBounds_.isEmpty()) {
+            const float xDivL = static_cast<float>(leftPanelBounds_.getRight() + 6);
+            g.drawVerticalLine(static_cast<int>(xDivL),
+                               static_cast<float>(leftPanelBounds_.getY() + 8),
+                               static_cast<float>(leftPanelBounds_.getBottom() - 8));
+
+            const int vibDivY = leftPanelBounds_.getBottom() - 48;
+            g.drawHorizontalLine(vibDivY, static_cast<float>(leftPanelBounds_.getX() + 8),
+                                 static_cast<float>(leftPanelBounds_.getRight() - 8));
+        }
+        if (!rightPanelBounds_.isEmpty()) {
+            const float xDivR = static_cast<float>(rightPanelBounds_.getX() - 6);
+            g.drawVerticalLine(static_cast<int>(xDivR),
+                               static_cast<float>(rightPanelBounds_.getY() + 8),
+                               static_cast<float>(rightPanelBounds_.getBottom() - 8));
+        }
+    }
+
+    // Subtle hairline above Row 4 Expression / Harmony controls (unified background)
+    if (!row4Bounds_.isEmpty()) {
+        g.setColour(pal.border.withAlpha(0.6f));
+        g.drawHorizontalLine(row4Bounds_.getY(), 14.0f, static_cast<float>(getWidth() - 14));
+    }
 
     // Bottom piano strip divider
-    const int pianoTop = getHeight() - 118;
+    const int pianoTop = getHeight() - 114;
     g.setColour(pal.barBg);
-    g.fillRect(0, pianoTop, getWidth(), 28);
+    g.fillRect(0, pianoTop, getWidth(), 26);
     g.setColour(pal.border);
     g.drawHorizontalLine(pianoTop, 0.0f, static_cast<float>(getWidth()));
 }
@@ -797,59 +1036,63 @@ void VokalTuneAudioProcessorEditor::paint(juce::Graphics& g) {
 void VokalTuneAudioProcessorEditor::resized() {
     auto r = getLocalBounds();
 
-    // Row 1: Top bar
+    // Row 1: Top bar (44 px)
     auto top = r.removeFromTop(44).reduced(14, 8);
     brandLabel_.setBounds(top.removeFromLeft(220));
-    bypassButton_.setBounds(top.removeFromRight(88));
+    bypassButton_.setBounds(top.removeFromRight(84));
+    top.removeFromRight(6);
+    themeButton_.setBounds(top.removeFromRight(58));
     top.removeFromRight(8);
-    themeButton_.setBounds(top.removeFromRight(64));
+    midiTargetButton_.setBounds(top.removeFromRight(92));
+    top.removeFromRight(6);
+    qualityButton_.setBounds(top.removeFromRight(76));
     top.removeFromRight(10);
-    modeBadge_.setBounds(top.removeFromRight(130));
+    modeBadge_.setBounds(top.removeFromRight(120));
 
-    // Row 2: Key/Scale + OLED preset + Mini knobs
-    auto row2 = r.removeFromTop(88).reduced(14, 6);
-    gateKnob_->setBounds(row2.removeFromLeft(72));
+    // Row 2: Key/Scale + OLED preset + 5 mini knobs (84 px)
+    auto row2 = r.removeFromTop(84).reduced(14, 6);
+    gateKnob_->setBounds(row2.removeFromLeft(66));
     row2.removeFromLeft(8);
 
-    auto keyCol = row2.removeFromLeft(220).reduced(0, 4);
-    auto keyTop = keyCol.removeFromTop(28);
-    keyBox_.setBounds(keyTop.removeFromLeft(64));
+    auto keyCol = row2.removeFromLeft(214).reduced(0, 4);
+    auto keyTop = keyCol.removeFromTop(26);
+    keyBox_.setBounds(keyTop.removeFromLeft(62));
     keyTop.removeFromLeft(6);
     scaleBox_.setBounds(keyTop);
     keyCol.removeFromTop(8);
     auto keyBot = keyCol.removeFromTop(26);
-    rangeBox_.setBounds(keyBot.removeFromLeft(134));
+    rangeBox_.setBounds(keyBot.removeFromLeft(130));
     keyBot.removeFromLeft(6);
     autoKeyButton_.setBounds(keyBot);
 
-    row2.removeFromLeft(14);
+    row2.removeFromLeft(12);
 
-    // Right 4 mini knobs
-    const int miniW = 70;
-    auto rightKnobs = row2.removeFromRight(miniW * 4 + 12);
-    formantKnob_->setBounds(rightKnobs.removeFromLeft(miniW));
-    rightKnobs.removeFromLeft(4);
-    transposeKnob_->setBounds(rightKnobs.removeFromLeft(miniW));
-    rightKnobs.removeFromLeft(4);
-    refHzKnob_->setBounds(rightKnobs.removeFromLeft(miniW));
-    rightKnobs.removeFromLeft(4);
-    mixKnob_->setBounds(rightKnobs.removeFromLeft(miniW));
+    const int miniW = 62;
+    auto rightMini = row2.removeFromRight(miniW * 5 + 16);
+    formantShiftKnob_->setBounds(rightMini.removeFromLeft(miniW));
+    rightMini.removeFromLeft(4);
+    transposeKnob_->setBounds(rightMini.removeFromLeft(miniW));
+    rightMini.removeFromLeft(4);
+    refHzKnob_->setBounds(rightMini.removeFromLeft(miniW));
+    rightMini.removeFromLeft(4);
+    mixKnob_->setBounds(rightMini.removeFromLeft(miniW));
+    rightMini.removeFromLeft(4);
+    outputGainKnob_->setBounds(rightMini.removeFromLeft(miniW));
 
-    row2.removeFromRight(14);
+    row2.removeFromRight(12);
 
-    // Center OLED preset + mode toggle
     auto centerOled = row2.reduced(0, 4);
-    presetBox_.setBounds(centerOled.removeFromTop(30));
+    presetBox_.setBounds(centerOled.removeFromTop(28));
     centerOled.removeFromTop(8);
     auto modeRow = centerOled.removeFromTop(26);
-    const int halfW = (modeRow.getWidth() - 6) / 2;
-    autoModeButton_.setBounds(modeRow.removeFromLeft(halfW));
+    const int halfMode = (modeRow.getWidth() - 6) / 2;
+    autoModeButton_.setBounds(modeRow.removeFromLeft(halfMode));
     modeRow.removeFromLeft(6);
     graphModeButton_.setBounds(modeRow);
 
-    // Bottom: Piano strip
-    auto pianoArea = r.removeFromBottom(118);
-    auto statusBar = pianoArea.removeFromTop(28).reduced(14, 3);
+    // Row 5: Bottom Piano (114 px)
+    auto pianoArea = r.removeFromBottom(114);
+    auto statusBar = pianoArea.removeFromTop(26).reduced(14, 3);
     if (resetAraEditsButton_.isVisible()) {
         resetAraEditsButton_.setBounds(statusBar.removeFromRight(130));
         statusBar.removeFromRight(8);
@@ -857,32 +1100,90 @@ void VokalTuneAudioProcessorEditor::resized() {
     statusLine_.setBounds(statusBar);
     piano_->setBounds(pianoArea);
 
-    // Center stage: Auto mode or ARA Graph
-    auto stage = r.reduced(20, 14);
+    // Row 4: Expression & Harmony strip (80 px)
+    row4Bounds_ = r.removeFromBottom(80);
+    auto r4 = row4Bounds_.reduced(16, 6);
+    const int r4KnobW = 78;
+    flexKnob_->setBounds(r4.removeFromLeft(r4KnobW));
+    r4.removeFromLeft(6);
+    humanizeKnob_->setBounds(r4.removeFromLeft(r4KnobW));
+    r4.removeFromLeft(6);
+    sibilantGuardKnob_->setBounds(r4.removeFromLeft(r4KnobW));
+    r4.removeFromLeft(6);
+    vibratoRateKnob_->setBounds(r4.removeFromLeft(r4KnobW));
+    r4.removeFromLeft(6);
+    vibratoOnsetKnob_->setBounds(r4.removeFromLeft(r4KnobW));
+
+    r4.removeFromLeft(18);
+    auto harmRight = r4;
+    auto harmCtrl = harmRight.removeFromRight(110).reduced(0, 6);
+    harmonyV1Box_.setBounds(harmCtrl.removeFromTop(24));
+    harmCtrl.removeFromTop(6);
+    harmonyV2Box_.setBounds(harmCtrl.removeFromTop(24));
+    harmRight.removeFromRight(10);
+    harmonyMixKnob_->setBounds(harmRight.removeFromRight(76));
+    harmRight.removeFromRight(10);
+    harmonyButton_.setBounds(harmRight.removeFromRight(112).withSizeKeepingCentre(112, 30));
+
+    // Row 3: Main stage
+    auto stage = r.reduced(14, 12);
     if (graphMode_) {
+        leftPanelBounds_ = {};
+        rightPanelBounds_ = {};
         araGraph_->setBounds(stage);
     } else {
-        const int dialSize = juce::jlimit(200, 290, stage.getHeight());
-        const int dialW = dialSize + 52;
-        const int sideW = (stage.getWidth() - dialW) / 2;
+        const int dialSize = juce::jlimit(196, 260, stage.getHeight());
+        const int dialW = dialSize + 44;
+        const int rightW = juce::jlimit(164, 210, stage.getWidth() / 5);
+        const int gap = 12;
 
-        auto leftSide = stage.removeFromLeft(sideW);
-        auto dialArea = stage.removeFromLeft(dialW);
-        auto rightSide = stage;
+        rightPanelBounds_ = stage.removeFromRight(rightW);
+        stage.removeFromRight(gap);
+        auto dialArea = stage.removeFromRight(dialW);
+        stage.removeFromRight(gap);
+        leftPanelBounds_ = stage;
 
         pitchDial_->setBounds(dialArea.withSizeKeepingCentre(dialW, dialSize));
 
-        const int lgW = juce::jmin(148, leftSide.getWidth() / 2);
-        const int mdW = juce::jmin(126, leftSide.getWidth() / 2);
-        const int lgH = juce::jmin(168, stage.getHeight());
-        const int mdH = juce::jmin(142, stage.getHeight());
+        // Inside left panel
+        auto lp = leftPanelBounds_.reduced(12, 10);
+        auto vibRow = lp.removeFromBottom(36);
+        vibratoLabel_.setBounds(vibRow.removeFromLeft(60));
+        vibratoOnButton_.setBounds(vibRow.removeFromLeft(44).withSizeKeepingCentre(44, 24));
+        vibRow.removeFromLeft(8);
+        vibratoReadout_.setBounds(vibRow.removeFromRight(52).withSizeKeepingCentre(52, 24));
+        vibRow.removeFromRight(8);
+        vibratoSlider_.setBounds(vibRow);
 
-        auto l1 = leftSide.removeFromLeft(leftSide.getWidth() / 2);
-        retuneKnob_->setBounds(l1.withSizeKeepingCentre(lgW, lgH).translated(0, -10));
-        flexKnob_->setBounds(leftSide.withSizeKeepingCentre(mdW, mdH).translated(0, 18));
+        lp.removeFromBottom(14);
+        const int bigW = juce::jlimit(106, 136, lp.getWidth() / 3);
+        const int bigH = juce::jmin(156, lp.getHeight());
+        retuneKnob_->setBounds(lp.removeFromLeft(bigW).withSizeKeepingCentre(bigW, bigH));
+        noteTransitionKnob_->setBounds(lp.removeFromRight(bigW).withSizeKeepingCentre(bigW, bigH));
 
-        auto r1 = rightSide.removeFromLeft(rightSide.getWidth() / 2);
-        vibratoKnob_->setBounds(r1.withSizeKeepingCentre(mdW, mdH).translated(0, 18));
-        humanizeKnob_->setBounds(rightSide.withSizeKeepingCentre(lgW, lgH).translated(0, -10));
+        auto midTol = lp.reduced(4, 2);
+        toleranceLabel_.setBounds(midTol.removeFromTop(18));
+        linkButton_.setBounds(midTol.removeFromBottom(26).withSizeKeepingCentre(72, 24));
+        midTol.removeFromBottom(4);
+        const int halfTol = midTol.getWidth() / 2;
+        const int smallH = juce::jmin(94, midTol.getHeight());
+        tolCentsKnob_->setBounds(midTol.removeFromLeft(halfTol).withSizeKeepingCentre(halfTol, smallH));
+        tolTimeKnob_->setBounds(midTol.withSizeKeepingCentre(midTol.getWidth(), smallH));
+
+        // Inside right panel
+        auto rp = rightPanelBounds_.reduced(12, 10);
+        correctionLabel_.setBounds(rp.removeFromTop(18));
+        auto corrHeader = rp.removeFromTop(28);
+        const int halfCorr = (corrHeader.getWidth() - 6) / 2;
+        correctionOnButton_.setBounds(corrHeader.removeFromLeft(halfCorr).reduced(0, 2));
+        corrHeader.removeFromLeft(6);
+        correctionReadout_.setBounds(corrHeader.reduced(0, 2));
+
+        formantModeButton_.setBounds(rp.removeFromBottom(28).reduced(2, 0));
+        rp.removeFromBottom(2);
+        formantModeLabel_.setBounds(rp.removeFromBottom(16));
+        rp.removeFromBottom(6);
+        const int corrSide = juce::jmin(rp.getWidth(), rp.getHeight(), 142);
+        correctionKnob_->setBounds(rp.withSizeKeepingCentre(corrSide, corrSide));
     }
 }
