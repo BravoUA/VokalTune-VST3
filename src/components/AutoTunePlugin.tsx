@@ -25,7 +25,7 @@ import type {
   TunerSettings,
   VocalInputType,
 } from '../types/studio';
-import { NOTE_NAMES_SHARP, SCALES, buildNoteMask } from '../audio/musicTheory';
+import { NOTE_NAMES_SHARP, SCALE_DISPLAY_ORDER, SCALES, buildNoteMask } from '../audio/musicTheory';
 import { AbCompareSwitch } from './AbCompareSwitch';
 import { CircularPitchMeter } from './CircularPitchMeter';
 import { PianoScaleKeyboard } from './PianoScaleKeyboard';
@@ -432,9 +432,9 @@ export function AutoTunePlugin({
                 onChange={(e) =>
                   handleRootOrScaleChange(tuner.rootNote, e.target.value as ScaleId)
                 }
-                className="h-8 px-2 text-xs font-medium rounded-md bg-[#F2F0EB] dark:bg-[#191D1C] border border-[#BEB9AE] dark:border-[#383F3C] text-[#242826] dark:text-[#E4E7E5] focus:outline-none focus:border-[#4E6E64] dark:focus:border-[#84A89B] cursor-pointer max-w-[162px]"
+                className="h-8 px-2 text-xs font-medium rounded-md bg-[#F2F0EB] dark:bg-[#191D1C] border border-[#BEB9AE] dark:border-[#383F3C] text-[#242826] dark:text-[#E4E7E5] focus:outline-none focus:border-[#4E6E64] dark:focus:border-[#84A89B] cursor-pointer max-w-[172px]"
               >
-                {SCALES.map((s) => (
+                {SCALE_DISPLAY_ORDER.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.label}
                   </option>

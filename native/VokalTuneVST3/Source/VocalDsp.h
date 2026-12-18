@@ -10,19 +10,20 @@
 namespace vokaltune {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoPi = 6.28318530717958647692;
 
 enum class VocalRange : int {
-    LowMale = 0,   // 72 - 420 Hz
-    AltoTenor = 1, // 105 - 680 Hz
-    Soprano = 2    // 165 - 1020 Hz
+    LowMale = 0,   // 68 - 440 Hz
+    AltoTenor = 1, // 92 - 740 Hz
+    Soprano = 2    // 155 - 1100 Hz
 };
 
 inline void getRangeBoundsHz(VocalRange range, float& minHz, float& maxHz) noexcept {
     switch (range) {
-        case VocalRange::LowMale:   minHz = 72.0f;  maxHz = 420.0f;  break;
-        case VocalRange::Soprano:   minHz = 165.0f; maxHz = 1020.0f; break;
+        case VocalRange::LowMale:   minHz = 68.0f;  maxHz = 440.0f;  break;
+        case VocalRange::Soprano:   minHz = 155.0f; maxHz = 1100.0f; break;
         case VocalRange::AltoTenor:
-        default:                    minHz = 105.0f; maxHz = 680.0f;  break;
+        default:                    minHz = 92.0f;  maxHz = 740.0f;  break;
     }
 }
 
@@ -54,7 +55,7 @@ inline uint16_t buildScaleMask(int rootNote, int scaleIndex) noexcept {
     static constexpr uint16_t kPatterns[9] = {
         0b111111111111, // 0: chromatic
         0b101010110101, // 1: major (0,2,4,5,7,9,11)
-        0b010110101101, // 2: natural_minor (0,2,3,5,7,8,10)
+        0b010110101101, // 2: minor (0,2,3,5,7,8,10)
         0b100110101101, // 3: harmonic_minor (0,2,3,5,7,8,11)
         0b101010101101, // 4: melodic_minor (0,2,3,5,7,9,11)
         0b011010101101, // 5: dorian (0,2,3,5,7,9,10)
@@ -64,7 +65,7 @@ inline uint16_t buildScaleMask(int rootNote, int scaleIndex) noexcept {
     };
     const int idx = std::clamp(scaleIndex, 0, 8);
     const int root = wrapPitchClass(rootNote);
-    uint16_t pattern = kPatterns[idx];
+    const uint16_t pattern = kPatterns[idx];
     uint16_t rotated = 0;
     for (int i = 0; i < 12; ++i) {
         if ((pattern & (1u << i)) != 0u) {
@@ -75,7 +76,7 @@ inline uint16_t buildScaleMask(int rootNote, int scaleIndex) noexcept {
 }
 
 inline int snapMidiToMask(float midiFloat, uint16_t noteMask) noexcept {
-    if ((noteMask & 0x0FFFu) == 0u) {
+    if ((noteMask & 0x0FFFu) == 0u || (noteMask & 0x0FFFu) == 0x0FFFu) {
         return static_cast<int>(std::lround(midiFloat));
     }
     const int center = static_cast<int>(std::lround(midiFloat));
@@ -99,7 +100,7 @@ struct TunerParamsSnapshot {
     bool bypass = false;
     int inputType = 1; // VocalRange::AltoTenor
     int rootNote = 9;
-    int scaleIndex = 2; // natural_minor
+    int scaleIndex = 2; // minor
     uint16_t noteMask = 0x0FFFu;
     float retuneSpeedMs = 18.0f;
     float humanizePercent = 25.0f;
@@ -218,34 +219,46 @@ struct DetectedNoteSegment {
 struct DetectedKey {
     bool valid = false;
     int rootNote = 9;
-    int scaleIndex = 2; // 1 = major, 2 = natural_minor
+    int scaleIndex = 2; // 1 = major, 2 = minor
     float confidence = 0.0f; // 0..1
 };
 
-// Krumhansl-Schmuckler pitch-class profile key estimator
-inline DetectedKey detectKeyFromMidiSamples(const std::vector<float>& midiSamples) noexcept {
+// Blended Krumhansl-Schmuckler & Temperley (2007) vocal pitch-class profile key estimator
+inline DetectedKey detectKeyFromMidiSamples(
+    const std::vector<float>& midiSamples,
+    const std::vector<float>* weights = nullptr) noexcept {
     DetectedKey result;
     if (midiSamples.size() < 4) return result;
 
     static constexpr double kMajorProfile[12] = {
-        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88
+        5.68, 2.11, 3.59, 2.08, 4.44, 3.80, 2.24, 5.01, 2.19, 3.52, 2.10, 2.94
     };
     static constexpr double kMinorProfile[12] = {
-        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17
+        5.83, 2.41, 3.51, 4.98, 2.31, 3.49, 2.25, 4.74, 3.84, 2.48, 3.31, 2.86
     };
 
     std::array<double, 12> hist{};
-    for (float m : midiSamples) {
-        if (m < 24.0f || m > 108.0f) continue;
-        hist[static_cast<size_t>(wrapPitchClass(static_cast<int>(std::lround(m))))] += 1.0;
+    size_t validCount = 0;
+    for (size_t i = 0; i < midiSamples.size(); ++i) {
+        const float m = midiSamples[i];
+        if (!std::isfinite(m) || m < 24.0f || m > 108.0f) continue;
+        const int nearest = static_cast<int>(std::lround(m));
+        const double dev = static_cast<double>(m) - static_cast<double>(nearest);
+        const double tuningWeight = std::exp(-(dev * dev) / 0.12);
+        double userWeight = 1.0;
+        if (weights != nullptr && i < weights->size() && std::isfinite((*weights)[i])) {
+            userWeight = std::max(0.1, static_cast<double>((*weights)[i]));
+        }
+        hist[static_cast<size_t>(wrapPitchClass(nearest))] += tuningWeight * userWeight;
+        ++validCount;
     }
 
     double sumH = 0.0;
     for (double v : hist) sumH += v;
-    if (sumH < 4.0) return result;
+    if (validCount < 4 || sumH <= 1.0e-6) return result;
     const double meanH = sumH / 12.0;
 
-    auto correlate = [&](int root, const double* profile) -> double {
+    auto correlate = [&](int root, const double* profile) noexcept -> double {
         double meanP = 0.0;
         for (int i = 0; i < 12; ++i) meanP += profile[i];
         meanP /= 12.0;
@@ -263,134 +276,534 @@ inline DetectedKey detectKeyFromMidiSamples(const std::vector<float>& midiSample
     };
 
     double bestCorr = -2.0;
+    double secondCorr = -2.0;
     for (int root = 0; root < 12; ++root) {
-        const double cmaj = correlate(root, kMajorProfile);
-        if (cmaj > bestCorr) {
-            bestCorr = cmaj;
-            result.rootNote = root;
-            result.scaleIndex = 1;
-        }
-        const double cmin = correlate(root, kMinorProfile);
-        if (cmin > bestCorr) {
-            bestCorr = cmin;
-            result.rootNote = root;
-            result.scaleIndex = 2;
+        const double scores[2] = {correlate(root, kMajorProfile), correlate(root, kMinorProfile)};
+        for (int sIdx = 0; sIdx < 2; ++sIdx) {
+            if (scores[sIdx] > bestCorr) {
+                secondCorr = bestCorr;
+                bestCorr = scores[sIdx];
+                result.rootNote = root;
+                result.scaleIndex = sIdx + 1;
+            } else if (scores[sIdx] > secondCorr) {
+                secondCorr = scores[sIdx];
+            }
         }
     }
+    const double margin = std::max(0.0, bestCorr - secondCorr);
     result.valid = true;
-    result.confidence = static_cast<float>(std::clamp((bestCorr + 1.0) * 0.5, 0.0, 1.0));
+    result.confidence = static_cast<float>(std::clamp(bestCorr * 0.72 + margin * 0.48, 0.0, 1.0));
     return result;
 }
 
-// Allocation-free-in-process YIN pitch detector
-class YinPitchDetector {
+// Allocation-free-in-transform iterative Radix-2 Cooley-Tukey FFT (double precision)
+class Radix2FFT {
 public:
-    static constexpr int kDefaultWindow = 1024;
-
-    void prepare(double sampleRate, int windowSize = kDefaultWindow) {
-        sr_ = std::max(8000.0, sampleRate);
-        winSize_ = std::max(512, windowSize);
-        halfWin_ = winSize_ / 2;
-        diff_.assign(static_cast<size_t>(halfWin_ + 2), 0.0f);
-        cmndf_.assign(static_cast<size_t>(halfWin_ + 2), 1.0f);
+    void prepare(int requestedSize) {
+        int n = 1;
+        int bits = 0;
+        while (n < requestedSize) {
+            n <<= 1;
+            ++bits;
+        }
+        size_ = n;
+        bitRev_.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < bits; ++b) {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+            bitRev_[static_cast<size_t>(i)] = rev;
+        }
+        const int half = n >> 1;
+        cosTable_.resize(static_cast<size_t>(half));
+        sinTable_.resize(static_cast<size_t>(half));
+        for (int i = 0; i < half; ++i) {
+            const double angle = (-kTwoPi * static_cast<double>(i)) / static_cast<double>(n);
+            cosTable_[static_cast<size_t>(i)] = std::cos(angle);
+            sinTable_[static_cast<size_t>(i)] = std::sin(angle);
+        }
     }
 
-    int windowSize() const noexcept { return winSize_; }
+    int size() const noexcept { return size_; }
 
-    PitchEstimate estimate(const float* samples, int count, float minHz, float maxHz, float threshold = 0.16f) noexcept {
-        PitchEstimate out;
-        if (samples == nullptr || count < winSize_ || halfWin_ < 16) return out;
-
-        const int tauMin = std::max(2, static_cast<int>(std::floor(sr_ / std::max(40.0f, maxHz))));
-        const int tauMax = std::min(halfWin_ - 1, static_cast<int>(std::ceil(sr_ / std::max(30.0f, minHz))));
-        if (tauMin >= tauMax) return out;
-
-        // Remove DC offset for accurate vocal periodicity
-        float mean = 0.0f;
-        for (int i = 0; i < winSize_; ++i) mean += samples[i];
-        mean /= static_cast<float>(winSize_);
-
-        diff_[0] = 0.0f;
-        for (int tau = 1; tau <= tauMax; ++tau) {
-            float sum = 0.0f;
-            for (int j = 0; j < halfWin_; ++j) {
-                const float d = (samples[j] - mean) - (samples[j + tau] - mean);
-                sum += d * d;
-            }
-            diff_[static_cast<size_t>(tau)] = sum;
-        }
-
-        cmndf_[0] = 1.0f;
-        float runningSum = 0.0f;
-        for (int tau = 1; tau <= tauMax; ++tau) {
-            runningSum += diff_[static_cast<size_t>(tau)];
-            cmndf_[static_cast<size_t>(tau)] =
-                runningSum > 1.0e-12f ? (diff_[static_cast<size_t>(tau)] * static_cast<float>(tau) / runningSum) : 1.0f;
-        }
-
-        int bestTau = -1;
-        for (int tau = tauMin; tau < tauMax; ++tau) {
-            if (cmndf_[static_cast<size_t>(tau)] < threshold) {
-                while (tau + 1 < tauMax && cmndf_[static_cast<size_t>(tau + 1)] < cmndf_[static_cast<size_t>(tau)]) {
-                    ++tau;
-                }
-                bestTau = tau;
-                break;
+    void transform(double* re, double* im, bool inverse = false) const noexcept {
+        const int n = size_;
+        for (int i = 0; i < n; ++i) {
+            const int j = bitRev_[static_cast<size_t>(i)];
+            if (j > i) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
             }
         }
-
-        if (bestTau < 0) {
-            // Fallback to global minimum if reasonably confident
-            float minVal = 1.0f;
-            int minIdx = -1;
-            for (int tau = tauMin; tau < tauMax; ++tau) {
-                if (cmndf_[static_cast<size_t>(tau)] < minVal) {
-                    minVal = cmndf_[static_cast<size_t>(tau)];
-                    minIdx = tau;
+        const double sign = inverse ? -1.0 : 1.0;
+        for (int len = 2; len <= n; len <<= 1) {
+            const int halfLen = len >> 1;
+            const int step = n / len;
+            for (int i = 0; i < n; i += len) {
+                int tw = 0;
+                for (int j = 0; j < halfLen; ++j) {
+                    const double wr = cosTable_[static_cast<size_t>(tw)];
+                    const double wi = sinTable_[static_cast<size_t>(tw)] * sign;
+                    const int idx1 = i + j;
+                    const int idx2 = idx1 + halfLen;
+                    const double r2 = re[idx2];
+                    const double i2 = im[idx2];
+                    const double tr = wr * r2 - wi * i2;
+                    const double ti = wr * i2 + wi * r2;
+                    re[idx2] = re[idx1] - tr;
+                    im[idx2] = im[idx1] - ti;
+                    re[idx1] += tr;
+                    im[idx1] += ti;
+                    tw += step;
                 }
             }
-            if (minIdx >= 0 && minVal < 0.28f) {
-                bestTau = minIdx;
-            } else {
-                return out;
+        }
+        if (inverse) {
+            const double invN = 1.0 / static_cast<double>(n);
+            for (int i = 0; i < n; ++i) {
+                re[i] *= invN;
+                im[i] *= invN;
             }
         }
+    }
 
-        // Parabolic interpolation around bestTau
-        float refinedTau = static_cast<float>(bestTau);
-        if (bestTau > 1 && bestTau < tauMax) {
-            const float s0 = cmndf_[static_cast<size_t>(bestTau - 1)];
-            const float s1 = cmndf_[static_cast<size_t>(bestTau)];
-            const float s2 = cmndf_[static_cast<size_t>(bestTau + 1)];
-            const float denom = 2.0f * (2.0f * s1 - s2 - s0);
-            if (std::fabs(denom) > 1.0e-9f) {
-                const float delta = std::clamp((s2 - s0) / denom, -0.5f, 0.5f);
-                refinedTau += delta;
-            }
+private:
+    int size_ = 0;
+    std::vector<int> bitRev_;
+    std::vector<double> cosTable_;
+    std::vector<double> sinTable_;
+};
+
+// Cascaded 2nd-order Butterworth HP + LP pre-filter for the pitch analysis path only
+class BiquadBandPass {
+public:
+    void prepare(double sampleRate) noexcept {
+        sr_ = std::max(8000.0, sampleRate);
+        lastHp_ = -1.0;
+        lastLp_ = -1.0;
+        configure(92.0f, 740.0f);
+        reset();
+    }
+
+    void configure(float minHz, float maxHz) noexcept {
+        const double hpHz = std::clamp(static_cast<double>(minHz) * 0.72, 32.0, sr_ * 0.15);
+        const double lpHz = std::clamp(std::min(static_cast<double>(maxHz) * 2.4, 2500.0), hpHz * 2.5, sr_ * 0.42);
+        if (std::fabs(hpHz - lastHp_) < 0.25 && std::fabs(lpHz - lastLp_) < 0.25) return;
+        lastHp_ = hpHz;
+        lastLp_ = lpHz;
+        constexpr double kInvSqrt2 = 0.70710678118654752440;
+
+        {
+            const double w0 = kTwoPi * hpHz / sr_;
+            const double c = std::cos(w0);
+            const double a = std::sin(w0) * kInvSqrt2;
+            const double invA0 = 1.0 / (1.0 + a);
+            hb0_ = (1.0 + c) * 0.5 * invA0;
+            hb1_ = -(1.0 + c) * invA0;
+            hb2_ = (1.0 + c) * 0.5 * invA0;
+            ha1_ = -2.0 * c * invA0;
+            ha2_ = (1.0 - a) * invA0;
         }
+        {
+            const double w0 = kTwoPi * lpHz / sr_;
+            const double c = std::cos(w0);
+            const double a = std::sin(w0) * kInvSqrt2;
+            const double invA0 = 1.0 / (1.0 + a);
+            lb0_ = (1.0 - c) * 0.5 * invA0;
+            lb1_ = (1.0 - c) * invA0;
+            lb2_ = (1.0 - c) * 0.5 * invA0;
+            la1_ = -2.0 * c * invA0;
+            la2_ = (1.0 - a) * invA0;
+        }
+    }
 
-        const float freq = static_cast<float>(sr_ / std::max(1.0f, refinedTau));
-        if (freq < minHz * 0.9f || freq > maxHz * 1.1f) return out;
+    void reset() noexcept {
+        hz1_ = hz2_ = lz1_ = lz2_ = 0.0;
+    }
 
-        out.voiced = true;
-        out.freqHz = freq;
-        out.confidence = std::clamp(1.0f - cmndf_[static_cast<size_t>(bestTau)], 0.0f, 1.0f);
-        return out;
+    float processSample(double x) noexcept {
+        const double hp = hb0_ * x + hz1_;
+        hz1_ = hb1_ * x - ha1_ * hp + hz2_;
+        hz2_ = hb2_ * x - ha2_ * hp;
+        const double lp = lb0_ * hp + lz1_;
+        lz1_ = lb1_ * hp - la1_ * lp + lz2_;
+        lz2_ = lb2_ * hp - la2_ * lp;
+        return static_cast<float>(lp);
     }
 
 private:
     double sr_ = 48000.0;
-    int winSize_ = kDefaultWindow;
-    int halfWin_ = kDefaultWindow / 2;
-    std::vector<float> diff_;
-    std::vector<float> cmndf_;
+    double lastHp_ = -1.0;
+    double lastLp_ = -1.0;
+    double hb0_ = 1.0, hb1_ = 0.0, hb2_ = 0.0, ha1_ = 0.0, ha2_ = 0.0;
+    double lb0_ = 1.0, lb1_ = 0.0, lb2_ = 0.0, la1_ = 0.0, la2_ = 0.0;
+    double hz1_ = 0.0, hz2_ = 0.0, lz1_ = 0.0, lz2_ = 0.0;
 };
 
-// Lightweight first-order high-shelf tilt filter for subtle formant-body compensation
+// Allocation-free-in-process FFT-accelerated Streaming pYIN + McLeod NSDF pitch detector
+class YinPitchDetector {
+public:
+    static constexpr int kDefaultWindow = 2048;
+
+    void prepare(double sampleRate, int windowSize = kDefaultWindow) {
+        sr_ = std::max(8000.0, sampleRate);
+        int n = 512;
+        while (n < windowSize) n <<= 1;
+        winSize_ = n;
+        halfWin_ = n >> 1;
+        fft_.prepare(n);
+        aRe_.assign(static_cast<size_t>(n), 0.0);
+        aIm_.assign(static_cast<size_t>(n), 0.0);
+        bRe_.assign(static_cast<size_t>(n), 0.0);
+        bIm_.assign(static_cast<size_t>(n), 0.0);
+        bpScratch_.assign(static_cast<size_t>(n), 0.0);
+        prefSq_.assign(static_cast<size_t>(n + 1), 0.0);
+        diff_.assign(static_cast<size_t>(halfWin_ + 2), 0.0);
+        cmndf_.assign(static_cast<size_t>(halfWin_ + 2), 1.0);
+        nsdf_.assign(static_cast<size_t>(halfWin_ + 2), 0.0);
+        oneshotFilter_.prepare(sr_);
+        reset();
+    }
+
+    void reset() noexcept {
+        lastVoicedMidi_ = 0.0;
+        lastRms_ = 0.0;
+        unvoicedFrames_ = 999;
+        octaveJumpStreak_ = 0;
+        pendingOctaveMidi_ = 0.0;
+        medianCount_ = 0;
+        medianIdx_ = 0;
+        oneshotFilter_.reset();
+    }
+
+    int windowSize() const noexcept { return winSize_; }
+
+    // Stateless single-frame estimate (uses C1-continuous odd-mirror warmup band-pass filter)
+    PitchEstimate estimate(const float* samples, int count, float minHz, float maxHz,
+                           float threshold = 0.45f) noexcept {
+        const float effThresh = std::clamp(threshold < 0.25f ? 0.45f : threshold, 0.25f, 0.55f);
+        return estimateInternal(samples, nullptr, count, minHz, maxHz, effThresh, false);
+    }
+
+    // Streaming estimate with continuous pre-filtered buffer, causal Viterbi continuity & 5-frame MIDI median
+    PitchEstimate estimateStreaming(const float* rawSamples, const float* bpSamples,
+                                    int count, float minHz, float maxHz) noexcept {
+        return estimateInternal(rawSamples, bpSamples, count, minHz, maxHz, 0.45f, true);
+    }
+
+private:
+    struct Candidate {
+        double tauRef = 0.0;
+        double midi = 0.0;
+        double cmndf = 1.0;
+        double score = -1.0e9;
+    };
+
+    static double medianSmall(const std::array<double, 5>& buf, int count) noexcept {
+        const int n = std::clamp(count, 0, 5);
+        if (n <= 0) return 0.0;
+        if (n == 1) return buf[0];
+        double tmp[5] = {buf[0], buf[1], buf[2], buf[3], buf[4]};
+        for (int i = 1; i < n; ++i) {
+            const double v = tmp[i];
+            int j = i - 1;
+            while (j >= 0 && tmp[j] > v) {
+                tmp[j + 1] = tmp[j];
+                --j;
+            }
+            tmp[j + 1] = v;
+        }
+        return tmp[n >> 1];
+    }
+
+    void recordUnvoiced() noexcept {
+        ++unvoicedFrames_;
+        if (unvoicedFrames_ > 6) {
+            medianCount_ = 0;
+            medianIdx_ = 0;
+            octaveJumpStreak_ = 0;
+        }
+    }
+
+    PitchEstimate estimateInternal(const float* rawSamples, const float* bpSamples,
+                                   int count, float minHz, float maxHz,
+                                   float candThreshold, bool streaming) noexcept {
+        PitchEstimate out;
+        if (rawSamples == nullptr || count < winSize_ || halfWin_ < 16) {
+            if (streaming) recordUnvoiced();
+            return out;
+        }
+
+        const int n = winSize_;
+        const int w = halfWin_;
+        double rawSum = 0.0;
+        double rawSumSq = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double s = static_cast<double>(rawSamples[i]);
+            rawSum += s;
+            rawSumSq += s * s;
+        }
+        const double rawMean = rawSum / static_cast<double>(n);
+        const double rawEnergy = std::max(0.0, rawSumSq - rawSum * rawMean);
+        const double rawRms = std::sqrt(rawEnergy / static_cast<double>(n));
+        if (rawRms < 0.001) {
+            if (streaming) recordUnvoiced();
+            return out;
+        }
+
+        double bpEnergy = 0.0;
+        double firstHalfEnergy = 0.0;
+        if (bpSamples != nullptr) {
+            for (int i = 0; i < n; ++i) {
+                const double v = static_cast<double>(bpSamples[i]);
+                bpScratch_[static_cast<size_t>(i)] = v;
+                bpEnergy += v * v;
+                if (i < w) firstHalfEnergy += v * v;
+            }
+        } else {
+            oneshotFilter_.configure(minHz, maxHz);
+            oneshotFilter_.reset();
+            const int warmLen = std::min(256, n - 1);
+            for (int i = warmLen; i >= 1; --i) {
+                (void)oneshotFilter_.processSample(static_cast<double>(rawSamples[i]) - rawMean);
+            }
+            for (int i = 0; i < n; ++i) {
+                const double v = static_cast<double>(
+                    oneshotFilter_.processSample(static_cast<double>(rawSamples[i]) - rawMean));
+                bpScratch_[static_cast<size_t>(i)] = v;
+                bpEnergy += v * v;
+                if (i < w) firstHalfEnergy += v * v;
+            }
+            // When the frame is already predominantly in-band, use DC-removed raw samples
+            // directly to avoid any finite-window filter edge transient at arbitrary phase.
+            if (bpEnergy >= rawEnergy * 0.65) {
+                for (int i = 0; i < n; ++i) {
+                    bpScratch_[static_cast<size_t>(i)] = static_cast<double>(rawSamples[i]) - rawMean;
+                }
+            }
+        }
+        const double secondHalfEnergy = bpEnergy - firstHalfEnergy;
+
+        // Reject unvoiced fricatives/sibilants/rumble and half-silent onset/release edges
+        if (bpEnergy < rawEnergy * 0.12 || firstHalfEnergy < bpEnergy * 0.08 || secondHalfEnergy < bpEnergy * 0.08) {
+            if (streaming) recordUnvoiced();
+            return out;
+        }
+
+        const int tauMin = std::max(4, static_cast<int>(std::floor(sr_ / std::max(40.0f, maxHz))));
+        const int tauMax = std::min(w - 2, static_cast<int>(std::ceil(sr_ / std::max(30.0f, minHz))));
+        if (tauMin >= tauMax) {
+            if (streaming) recordUnvoiced();
+            return out;
+        }
+
+        // Exact linear cross-correlation via Radix-2 FFT (zero circular wrap-around for tau in [0..W])
+        prefSq_[0] = 0.0;
+        for (int i = 0; i < w; ++i) {
+            const double v = bpScratch_[static_cast<size_t>(i)];
+            const size_t si = static_cast<size_t>(i);
+            aRe_[si] = v; aIm_[si] = 0.0;
+            bRe_[si] = v; bIm_[si] = 0.0;
+            prefSq_[si + 1] = prefSq_[si] + v * v;
+        }
+        for (int i = w; i < n; ++i) {
+            const double v = bpScratch_[static_cast<size_t>(i)];
+            const size_t si = static_cast<size_t>(i);
+            aRe_[si] = 0.0; aIm_[si] = 0.0;
+            bRe_[si] = v;   bIm_[si] = 0.0;
+            prefSq_[si + 1] = prefSq_[si] + v * v;
+        }
+
+        fft_.transform(aRe_.data(), aIm_.data(), false);
+        fft_.transform(bRe_.data(), bIm_.data(), false);
+        for (int k = 0; k < n; ++k) {
+            const size_t sk = static_cast<size_t>(k);
+            const double ar = aRe_[sk], ai = aIm_[sk];
+            const double br = bRe_[sk], bi = bIm_[sk];
+            aRe_[sk] = ar * br + ai * bi;
+            aIm_[sk] = ar * bi - ai * br;
+        }
+        fft_.transform(aRe_.data(), aIm_.data(), true);
+
+        const double e0 = prefSq_[static_cast<size_t>(w)];
+        diff_[0] = 0.0;
+        cmndf_[0] = 1.0;
+        nsdf_[0] = 1.0;
+        double runningSum = 0.0;
+        for (int tau = 1; tau <= tauMax + 1; ++tau) {
+            const size_t st = static_cast<size_t>(tau);
+            const double eTau = prefSq_[st + static_cast<size_t>(w)] - prefSq_[st];
+            const double ePair = e0 + eTau;
+            const double d = std::max(0.0, ePair - 2.0 * aRe_[st]);
+            diff_[st] = d;
+            runningSum += d;
+            cmndf_[st] = runningSum > 1.0e-18 ? (d * static_cast<double>(tau)) / runningSum : 1.0;
+            nsdf_[st] = ePair > 1.0e-18 ? 1.0 - d / ePair : 0.0;
+        }
+
+        std::array<Candidate, 12> cands{};
+        int cCount = 0;
+        const double logTauMin = std::log2(static_cast<double>(tauMin));
+        const double thresh = static_cast<double>(candThreshold);
+
+        for (int tau = tauMin; tau <= tauMax; ++tau) {
+            const size_t st = static_cast<size_t>(tau);
+            const double c = cmndf_[st];
+            if (c >= thresh || nsdf_[st] <= 0.42) continue;
+            if (c <= cmndf_[st - 1] && c <= cmndf_[st + 1]) {
+                // YIN Step 5: refine on raw diff[] and apply parabolic interpolation
+                int tBest = tau;
+                if (tau > 1 && diff_[static_cast<size_t>(tau - 1)] < diff_[static_cast<size_t>(tBest)]) tBest = tau - 1;
+                if (tau < tauMax && diff_[static_cast<size_t>(tau + 1)] < diff_[static_cast<size_t>(tBest)]) tBest = tau + 1;
+
+                double tauRef = static_cast<double>(tBest);
+                if (tBest > 1 && tBest <= tauMax) {
+                    const double s0 = diff_[static_cast<size_t>(tBest - 1)];
+                    const double s1 = diff_[static_cast<size_t>(tBest)];
+                    const double s2 = diff_[static_cast<size_t>(tBest + 1)];
+                    const double denom = 2.0 * (s0 - 2.0 * s1 + s2);
+                    if (std::fabs(denom) > 1.0e-18) {
+                        tauRef += std::clamp((s0 - s2) / denom, -0.5, 0.5);
+                    }
+                }
+
+                const double freq = sr_ / tauRef;
+                if (freq < static_cast<double>(minHz) * 0.96 || freq > static_cast<double>(maxHz) * 1.04) continue;
+                const double midi = 69.0 + 12.0 * std::log2(freq / 440.0);
+                const double emit = (1.0 - c) * 2.2 + nsdf_[st] * 0.6 - 0.08 * (std::log2(tauRef) - logTauMin);
+
+                if (cCount < 12) {
+                    cands[static_cast<size_t>(cCount++)] = {tauRef, midi, c, emit};
+                } else {
+                    int worst = 0;
+                    for (int j = 1; j < 12; ++j) {
+                        if (cands[static_cast<size_t>(j)].score < cands[static_cast<size_t>(worst)].score) worst = j;
+                    }
+                    if (emit > cands[static_cast<size_t>(worst)].score) {
+                        cands[static_cast<size_t>(worst)] = {tauRef, midi, c, emit};
+                    }
+                }
+            }
+        }
+
+        if (cCount == 0) {
+            if (streaming) recordUnvoiced();
+            return out;
+        }
+
+        // Penalize integer sub-harmonics (2*T, 3*T) when a clean fundamental exists at T
+        for (int i = 0; i < cCount; ++i) {
+            auto& cand = cands[static_cast<size_t>(i)];
+            for (int div = 2; div <= 3; ++div) {
+                const int sub = static_cast<int>(std::lround(cand.tauRef / static_cast<double>(div)));
+                if (sub >= tauMin && sub <= tauMax) {
+                    double minSub = cmndf_[static_cast<size_t>(sub)];
+                    if (sub - 1 >= tauMin) minSub = std::min(minSub, cmndf_[static_cast<size_t>(sub - 1)]);
+                    if (sub + 1 <= tauMax) minSub = std::min(minSub, cmndf_[static_cast<size_t>(sub + 1)]);
+                    if (minSub < 0.14 && minSub <= cand.cmndf + 0.035) {
+                        cand.score -= 0.48;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool hasPrev = streaming && lastVoicedMidi_ > 0.0 && unvoicedFrames_ <= 6;
+        const bool steadyAmp = hasPrev && rawRms > lastRms_ * 0.55 && rawRms < lastRms_ * 1.8;
+
+        int bestIdx = 0;
+        double bestScore = -1.0e12;
+        int topEmitIdx = 0;
+        for (int i = 0; i < cCount; ++i) {
+            const auto& cand = cands[static_cast<size_t>(i)];
+            if (cand.score > cands[static_cast<size_t>(topEmitIdx)].score) topEmitIdx = i;
+            double s = cand.score;
+            if (hasPrev) {
+                const double delta = std::fabs(cand.midi - lastVoicedMidi_);
+                s -= 0.055 * std::min(delta, 24.0);
+                if ((std::fabs(delta - 12.0) < 1.2 || std::fabs(delta - 24.0) < 1.5) && steadyAmp) {
+                    const bool samePending =
+                        octaveJumpStreak_ >= 2 && std::fabs(cand.midi - pendingOctaveMidi_) < 1.2;
+                    if (!samePending) s -= 0.85;
+                }
+            }
+            if (s > bestScore) {
+                bestScore = s;
+                bestIdx = i;
+            }
+        }
+
+        if (hasPrev) {
+            const double emitDelta = std::fabs(cands[static_cast<size_t>(topEmitIdx)].midi - lastVoicedMidi_);
+            if (std::fabs(emitDelta - 12.0) < 1.2 || std::fabs(emitDelta - 24.0) < 1.5) {
+                if (std::fabs(cands[static_cast<size_t>(topEmitIdx)].midi - pendingOctaveMidi_) < 1.2) {
+                    ++octaveJumpStreak_;
+                } else {
+                    pendingOctaveMidi_ = cands[static_cast<size_t>(topEmitIdx)].midi;
+                    octaveJumpStreak_ = 1;
+                }
+            } else {
+                octaveJumpStreak_ = 0;
+            }
+        }
+
+        const auto& chosen = cands[static_cast<size_t>(bestIdx)];
+        const double conf = std::clamp(1.0 - chosen.cmndf * 0.85, 0.0, 1.0);
+        if (conf < (hasPrev ? 0.56 : 0.62)) {
+            if (streaming) recordUnvoiced();
+            out.confidence = static_cast<float>(conf);
+            return out;
+        }
+
+        double outMidi = chosen.midi;
+        if (streaming) {
+            if (lastVoicedMidi_ > 0.0 && std::fabs(outMidi - lastVoicedMidi_) > 5.0) {
+                medianCount_ = 0;
+                medianIdx_ = 0;
+            }
+            medianBuf_[static_cast<size_t>(medianIdx_)] = outMidi;
+            medianIdx_ = (medianIdx_ + 1) % 5;
+            if (medianCount_ < 5) ++medianCount_;
+            outMidi = medianSmall(medianBuf_, medianCount_);
+            lastVoicedMidi_ = outMidi;
+            lastRms_ = rawRms;
+            unvoicedFrames_ = 0;
+        }
+
+        out.voiced = true;
+        out.freqHz = static_cast<float>(440.0 * std::pow(2.0, (outMidi - 69.0) / 12.0));
+        out.confidence = static_cast<float>(conf);
+        return out;
+    }
+
+    double sr_ = 48000.0;
+    int winSize_ = kDefaultWindow;
+    int halfWin_ = kDefaultWindow / 2;
+    Radix2FFT fft_;
+    std::vector<double> aRe_, aIm_, bRe_, bIm_;
+    std::vector<double> bpScratch_, prefSq_;
+    std::vector<double> diff_, cmndf_, nsdf_;
+    BiquadBandPass oneshotFilter_;
+
+    double lastVoicedMidi_ = 0.0;
+    double lastRms_ = 0.0;
+    int unvoicedFrames_ = 999;
+    int octaveJumpStreak_ = 0;
+    double pendingOctaveMidi_ = 0.0;
+    std::array<double, 5> medianBuf_{};
+    int medianCount_ = 0;
+    int medianIdx_ = 0;
+};
+
+// High-shelf tilt filter for subtle formant-body compensation (exact unity at 0 st)
 class FormantTiltFilter {
 public:
     void prepare(double sampleRate) noexcept {
         sr_ = std::max(8000.0, sampleRate);
+        lastShift_ = 999.0f;
         reset();
         update(0.0f);
     }
@@ -405,9 +818,14 @@ public:
         if (std::fabs(clamped - lastShift_) < 0.05f) return;
         lastShift_ = clamped;
 
+        if (std::fabs(clamped) < 0.05f) {
+            b0_ = 1.0f; b1_ = 0.0f; b2_ = 0.0f; a1_ = 0.0f; a2_ = 0.0f;
+            return;
+        }
+
         const double gainDb = static_cast<double>(clamped) * 0.55;
         const double A = std::pow(10.0, gainDb / 40.0);
-        const double w0 = 2.0 * kPi * std::min(0.4 * sr_, 1650.0) / sr_;
+        const double w0 = kTwoPi * std::min(0.4 * sr_, 1650.0) / sr_;
         const double cosW0 = std::cos(w0);
         const double sinW0 = std::sin(w0);
         const double alpha = sinW0 * 0.5 * std::sqrt((A + 1.0 / A) * (1.0 / 0.707 - 1.0) + 2.0);
@@ -442,72 +860,139 @@ private:
     float z1_ = 0.0f, z2_ = 0.0f;
 };
 
-// Dual-tap Hann-windowed fractional delay-line pitch shifter (cubic Hermite)
-class GranularPitchShifterChannel {
+// Pitch-synchronous dual-tap PSOLA/WSOLA-hybrid multi-channel pitch shifter
+class PitchSyncShifter {
 public:
-    void prepare(double sampleRate, float grainMs = 34.0f) {
+    void prepare(double sampleRate, int maxChannels) {
         sr_ = std::max(8000.0, sampleRate);
-        grainSamples_ = std::max(256.0f, static_cast<float>(sr_ * grainMs * 0.001));
-        int size = 1;
-        const int needed = static_cast<int>(grainSamples_ * 4.0f) + 64;
-        while (size < needed) size <<= 1;
-        mask_ = size - 1;
-        buffer_.assign(static_cast<size_t>(size), 0.0f);
-        tilt_.prepare(sr_);
+        bufSize_ = sr_ >= 88200.0 ? 16384 : 8192;
+        mask_ = bufSize_ - 1;
+        nominalDelay_ = static_cast<int>(std::lround(sr_ * 0.012));
+        maxDelay_ = std::min(static_cast<double>(bufSize_ - 64), std::round(sr_ * 0.06));
+        const int chCount = std::max(1, maxChannels);
+        rings_.assign(static_cast<size_t>(chCount), std::vector<float>(static_cast<size_t>(bufSize_), 0.0f));
+        monoRing_.assign(static_cast<size_t>(bufSize_), 0.0f);
+        tilts_.resize(static_cast<size_t>(chCount));
+        for (auto& t : tilts_) t.prepare(sr_);
         reset();
     }
 
     void reset() noexcept {
-        std::fill(buffer_.begin(), buffer_.end(), 0.0f);
+        for (auto& r : rings_) std::fill(r.begin(), r.end(), 0.0f);
+        std::fill(monoRing_.begin(), monoRing_.end(), 0.0f);
+        for (auto& t : tilts_) t.reset();
         writePos_ = 0;
-        phase_ = 0.0f;
-        tilt_.reset();
+        activeDelay_ = static_cast<double>(nominalDelay_);
+        idleDelay_ = static_cast<double>(nominalDelay_);
+        xfading_ = false;
+        xfadePos_ = 0;
+        xfadeLen_ = 128;
+        silenceCount_ = 0;
     }
 
-    int latencySamples() const noexcept {
-        return static_cast<int>(grainSamples_ * 0.5f);
-    }
+    int latencySamples() const noexcept { return nominalDelay_; }
+    int numChannels() const noexcept { return static_cast<int>(rings_.size()); }
 
-    float processSample(float input, float pitchRatio, float formantTiltSemitones) noexcept {
-        if (buffer_.empty()) return input;
-        buffer_[static_cast<size_t>(writePos_)] = input;
+    void processFrame(float* const* channels, int numChannels, int sampleIndex,
+                      float pitchRatio, float wetMix, float outGain,
+                      float formantTiltSemitones, float periodSamples, bool voiced,
+                      bool bypass, float& outPeak) noexcept {
+        const int activeCh = std::min(numChannels, static_cast<int>(rings_.size()));
+        const int wp = writePos_;
 
-        const float clampedRatio = std::clamp(pitchRatio, 0.5f, 2.0f);
-        const float rate = (1.0f - clampedRatio) / grainSamples_;
-        phase_ += rate;
-        if (phase_ >= 1.0f) phase_ -= 1.0f;
-        if (phase_ < 0.0f) phase_ += 1.0f;
+        float mono = 0.0f;
+        for (int ch = 0; ch < activeCh; ++ch) {
+            const float s = channels[ch][sampleIndex];
+            rings_[static_cast<size_t>(ch)][static_cast<size_t>(wp)] = s;
+            mono += s;
+        }
+        mono /= static_cast<float>(activeCh);
+        monoRing_[static_cast<size_t>(wp)] = mono;
 
-        float phase2 = phase_ + 0.5f;
-        if (phase2 >= 1.0f) phase2 -= 1.0f;
-
-        const float delay1 = phase_ * grainSamples_ + 4.0f;
-        const float delay2 = phase2 * grainSamples_ + 4.0f;
-
-        const float w1 = 0.5f - 0.5f * std::cos(static_cast<float>(2.0 * kPi) * phase_);
-        const float w2 = 0.5f - 0.5f * std::cos(static_cast<float>(2.0 * kPi) * phase2);
-
-        float wet = readHermite(delay1) * w1 + readHermite(delay2) * w2;
-        if (std::fabs(formantTiltSemitones) > 0.1f) {
-            tilt_.update(formantTiltSemitones);
-            wet = tilt_.process(wet);
+        if (std::fabs(mono) < 1.0e-4f) {
+            ++silenceCount_;
+            if (silenceCount_ == 64 && !xfading_) {
+                activeDelay_ = static_cast<double>(nominalDelay_);
+            }
+        } else {
+            silenceCount_ = 0;
         }
 
-        writePos_ = (writePos_ + 1) & mask_;
-        return wet;
+        const double ratio = std::clamp(static_cast<double>(pitchRatio), 0.5, 2.0);
+        const double delayDelta = std::fabs(ratio - 1.0) < 0.0004 ? 0.0 : (1.0 - ratio);
+
+        if (!xfading_ && delayDelta != 0.0) {
+            const double t0Est = voiced && periodSamples > 20.0f ? static_cast<double>(periodSamples) : sr_ * 0.008;
+            const double estXfade = std::round(std::clamp(0.8 * t0Est, 48.0, sr_ * 0.012));
+            if (delayDelta < 0.0) {
+                if (activeDelay_ <= kMinDelay + (ratio - 1.0) * estXfade + 16.0) {
+                    startSplice(true, static_cast<double>(periodSamples), voiced);
+                }
+            } else {
+                if (activeDelay_ >= maxDelay_ - (1.0 - ratio) * estXfade - 16.0) {
+                    startSplice(false, static_cast<double>(periodSamples), voiced);
+                }
+            }
+        }
+
+        double wIdle = 0.0;
+        double wActive = 1.0;
+        const bool isXfading = xfading_;
+        if (isXfading) {
+            wIdle = 0.5 - 0.5 * std::cos(kPi * static_cast<double>(xfadePos_) / static_cast<double>(xfadeLen_));
+            wActive = 1.0 - wIdle;
+        }
+        const double aDel = std::clamp(activeDelay_, 4.0, static_cast<double>(bufSize_ - 4));
+        const double iDel = std::clamp(idleDelay_, 4.0, static_cast<double>(bufSize_ - 4));
+        const int dryIdx = (wp - nominalDelay_) & mask_;
+
+        if (!bypass) {
+            for (int ch = 0; ch < activeCh; ++ch) {
+                const auto& ring = rings_[static_cast<size_t>(ch)];
+                float wet = isXfading
+                    ? static_cast<float>(readHermite(ring, aDel) * wActive + readHermite(ring, iDel) * wIdle)
+                    : readHermite(ring, aDel);
+                auto& tilt = tilts_[static_cast<size_t>(ch)];
+                tilt.update(formantTiltSemitones);
+                if (std::fabs(formantTiltSemitones) > 0.05f) {
+                    wet = tilt.process(wet);
+                }
+                const float dry = ring[static_cast<size_t>(dryIdx)];
+                const float y = (dry * (1.0f - wetMix) + wet * wetMix) * outGain;
+                channels[ch][sampleIndex] = y;
+                outPeak = std::max(outPeak, std::fabs(y));
+            }
+        } else {
+            for (int ch = 0; ch < activeCh; ++ch) {
+                const float y = channels[ch][sampleIndex] * outGain;
+                channels[ch][sampleIndex] = y;
+                outPeak = std::max(outPeak, std::fabs(y));
+            }
+        }
+
+        if (isXfading) {
+            ++xfadePos_;
+            if (xfadePos_ >= xfadeLen_) {
+                activeDelay_ = idleDelay_;
+                xfading_ = false;
+            }
+        }
+        activeDelay_ += delayDelta;
+        if (xfading_) idleDelay_ += delayDelta;
+        writePos_ = (wp + 1) & mask_;
     }
 
 private:
-    float readHermite(float delaySamples) const noexcept {
-        const float readPos = static_cast<float>(writePos_) - delaySamples;
+    static constexpr double kMinDelay = 8.0;
+
+    float readHermite(const std::vector<float>& ring, double delaySamples) const noexcept {
+        const double readPos = static_cast<double>(writePos_) - delaySamples;
         const int i1 = static_cast<int>(std::floor(readPos));
-        const float frac = readPos - static_cast<float>(i1);
-
-        const float y0 = buffer_[static_cast<size_t>((i1 - 1) & mask_)];
-        const float y1 = buffer_[static_cast<size_t>(i1 & mask_)];
-        const float y2 = buffer_[static_cast<size_t>((i1 + 1) & mask_)];
-        const float y3 = buffer_[static_cast<size_t>((i1 + 2) & mask_)];
-
+        const float frac = static_cast<float>(readPos - static_cast<double>(i1));
+        const float y0 = ring[static_cast<size_t>((i1 - 1) & mask_)];
+        const float y1 = ring[static_cast<size_t>(i1 & mask_)];
+        const float y2 = ring[static_cast<size_t>((i1 + 1) & mask_)];
+        const float y3 = ring[static_cast<size_t>((i1 + 2) & mask_)];
         const float c0 = y1;
         const float c1 = 0.5f * (y2 - y0);
         const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
@@ -515,63 +1000,142 @@ private:
         return ((c3 * frac + c2) * frac + c1) * frac + c0;
     }
 
+    double refineDelayWsola(double refDelay, double candDelay, double period, bool voiced) const noexcept {
+        if (!voiced || period < 20.0) return candDelay;
+        const int searchR = std::min(12, static_cast<int>(std::floor(period * 0.15)));
+        if (searchR < 1) return candDelay;
+
+        const int probeStep = std::max(1, static_cast<int>(std::floor(period / 32.0)));
+        const int refBase = writePos_ - static_cast<int>(std::lround(refDelay));
+        const int candBase = writePos_ - static_cast<int>(std::lround(candDelay));
+        const double low = kMinDelay + 4.0;
+        const double high = maxDelay_ - 4.0;
+
+        int bestOffset = 0;
+        double bestCorr = -2.0;
+        for (int d = -searchR; d <= searchR; ++d) {
+            const double td = candDelay + static_cast<double>(d);
+            if (td < low || td > high) continue;
+            double num = 0.0, ea = 0.0, eb = 0.0;
+            for (int k = 0; k < 16; ++k) {
+                const int lag = k * probeStep;
+                const double a = static_cast<double>(monoRing_[static_cast<size_t>((refBase - lag) & mask_)]);
+                const double b = static_cast<double>(monoRing_[static_cast<size_t>((candBase - d - lag) & mask_)]);
+                num += a * b;
+                ea += a * a;
+                eb += b * b;
+            }
+            const double corr = num / (std::sqrt(ea * eb) + 1.0e-12);
+            if (corr > bestCorr) {
+                bestCorr = corr;
+                bestOffset = d;
+            }
+        }
+        return candDelay + static_cast<double>(bestOffset);
+    }
+
+    void startSplice(bool shiftUp, double periodSamples, bool voiced) noexcept {
+        const double minP = sr_ / 1200.0;
+        const double maxP = sr_ / 55.0;
+        const double t0 = voiced && periodSamples >= minP && periodSamples <= maxP ? periodSamples : sr_ * 0.008;
+        const int xfLen = static_cast<int>(std::lround(std::clamp(0.8 * t0, 48.0, sr_ * 0.012)));
+        const double minSpan = std::max(1.4 * static_cast<double>(xfLen), sr_ * 0.008);
+        int k = std::max(1, static_cast<int>(std::ceil(minSpan / t0)));
+        double jump = static_cast<double>(k) * t0;
+
+        const double avail = shiftUp ? (maxDelay_ - 24.0 - activeDelay_) : (activeDelay_ - (kMinDelay + 24.0));
+        if (jump > avail && avail > 32.0) {
+            k = std::max(1, static_cast<int>(std::floor(avail / t0)));
+            jump = std::min(avail, static_cast<double>(k) * t0);
+        }
+        const double rawCand = std::clamp(
+            shiftUp ? (activeDelay_ + jump) : (activeDelay_ - jump),
+            kMinDelay + 8.0, maxDelay_ - 8.0);
+        idleDelay_ = refineDelayWsola(activeDelay_, rawCand, t0, voiced);
+        xfadeLen_ = xfLen;
+        xfadePos_ = 0;
+        xfading_ = true;
+    }
+
     double sr_ = 48000.0;
-    float grainSamples_ = 1600.0f;
-    int mask_ = 0;
+    int bufSize_ = 8192;
+    int mask_ = 8191;
+    int nominalDelay_ = 576;
+    double maxDelay_ = 2880.0;
+    std::vector<std::vector<float>> rings_;
+    std::vector<float> monoRing_;
+    std::vector<FormantTiltFilter> tilts_;
     int writePos_ = 0;
-    float phase_ = 0.0f;
-    std::vector<float> buffer_;
-    FormantTiltFilter tilt_;
+    double activeDelay_ = 576.0;
+    double idleDelay_ = 576.0;
+    bool xfading_ = false;
+    int xfadePos_ = 0;
+    int xfadeLen_ = 128;
+    int silenceCount_ = 0;
 };
 
-// Full stereo real-time vocal pitch correction engine
+// Full stereo/multi-channel real-time vocal pitch correction engine
 class VocalTunerEngine {
 public:
     void prepare(double sampleRate, int maxChannels) {
         sr_ = std::max(8000.0, sampleRate);
-        const int winSize = sr_ >= 88200.0 ? 2048 : 1024;
-        hopSize_ = winSize / 4;
+        const int winSize = sr_ >= 88200.0 ? 4096 : 2048;
+        winMask_ = winSize - 1;
+        hopSize_ = sr_ >= 88200.0 ? 512 : 256;
+        bandPass_.prepare(sr_);
         detector_.prepare(sr_, winSize);
-        analysisRing_.assign(static_cast<size_t>(winSize * 2), 0.0f);
-        analysisScratch_.assign(static_cast<size_t>(winSize), 0.0f);
-
-        const int chCount = std::max(1, maxChannels);
-        shifters_.resize(static_cast<size_t>(chCount));
-        for (auto& s : shifters_) s.prepare(sr_, 34.0f);
-
+        rawRing_.assign(static_cast<size_t>(winSize), 0.0f);
+        bpRing_.assign(static_cast<size_t>(winSize), 0.0f);
+        rawScratch_.assign(static_cast<size_t>(winSize), 0.0f);
+        bpScratch_.assign(static_cast<size_t>(winSize), 0.0f);
+        shifter_.prepare(sr_, std::max(1, maxChannels));
         reset();
     }
 
     void reset() noexcept {
-        std::fill(analysisRing_.begin(), analysisRing_.end(), 0.0f);
+        std::fill(rawRing_.begin(), rawRing_.end(), 0.0f);
+        std::fill(bpRing_.begin(), bpRing_.end(), 0.0f);
+        bandPass_.reset();
+        detector_.reset();
+        shifter_.reset();
         ringWrite_ = 0;
         samplesSinceAnalysis_ = 0;
         smoothedRatio_ = 1.0f;
         targetRatio_ = 1.0f;
+        currentShiftSemis_ = 0.0f;
         slowMidi_ = 0.0f;
-        lastTargetMidi_ = 0;
+        lockedTargetMidi_ = -1;
+        candidateMidi_ = -1;
+        candidateStreak_ = 0;
+        hangoverFrames_ = 0;
         noteHoldSec_ = 0.0f;
         vibratoPhase_ = 0.0;
         lastShiftSemitones_ = 0.0f;
-        for (auto& s : shifters_) s.reset();
+        lastVoicedFreq_ = 0.0f;
+        lastVoicedMidi_ = 0.0f;
+        activeVoiced_ = false;
+        activePeriod_ = static_cast<float>(sr_ / 220.0);
     }
 
     int latencySamples() const noexcept {
-        return shifters_.empty() ? 0 : shifters_[0].latencySamples();
+        return shifter_.latencySamples();
     }
 
     void processBlock(float* const* channels, int numChannels, int numSamples,
                       const TunerParamsSnapshot& params, AtomicTelemetry* telemetry = nullptr,
                       float externalExtraSemitones = 0.0f) noexcept {
         if (numChannels <= 0 || numSamples <= 0 || channels == nullptr) return;
-        const int activeCh = std::min(numChannels, static_cast<int>(shifters_.size()));
+        const int activeCh = std::min(numChannels, shifter_.numChannels());
         const int winSize = detector_.windowSize();
-        const int ringSize = static_cast<int>(analysisRing_.size());
         const float gateLin = dbToGain(params.inputGateDb);
         const float wetMix = std::clamp(params.dryWetMix * 0.01f, 0.0f, 1.0f);
         const float outGain = dbToGain(params.outputGainDb);
-        const float retuneSec = std::clamp(params.retuneSpeedMs * 0.001f, 0.0005f, 0.4f);
-        const float smoothCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sr_ * retuneSec));
+        // Light per-sample zipper smoothing (1.5 ms); retune speed is shaped directly on shiftSemis per hop
+        const float ratioCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(sr_ * 0.0015));
+
+        float minHz = 92.0f, maxHz = 740.0f;
+        getRangeBoundsHz(static_cast<VocalRange>(params.inputType), minHz, maxHz);
+        bandPass_.configure(minHz, maxHz);
 
         float inPeak = 0.0f;
         float outPeak = 0.0f;
@@ -585,58 +1149,50 @@ public:
             }
             mono /= static_cast<float>(activeCh);
 
-            analysisRing_[static_cast<size_t>(ringWrite_)] = mono;
-            ringWrite_ = (ringWrite_ + 1) % ringSize;
+            rawRing_[static_cast<size_t>(ringWrite_)] = mono;
+            bpRing_[static_cast<size_t>(ringWrite_)] = bandPass_.processSample(static_cast<double>(mono));
+            ringWrite_ = (ringWrite_ + 1) & winMask_;
             ++samplesSinceAnalysis_;
 
             if (samplesSinceAnalysis_ >= hopSize_) {
                 samplesSinceAnalysis_ = 0;
-                float sumSq = 0.0f;
-                int idx = (ringWrite_ - winSize + ringSize) % ringSize;
+                double sumSq = 0.0;
                 for (int k = 0; k < winSize; ++k) {
-                    const float v = analysisRing_[static_cast<size_t>(idx)];
-                    analysisScratch_[static_cast<size_t>(k)] = v;
-                    sumSq += v * v;
-                    idx = (idx + 1) % ringSize;
+                    const size_t idx = static_cast<size_t>((ringWrite_ + k) & winMask_);
+                    const float rv = rawRing_[idx];
+                    rawScratch_[static_cast<size_t>(k)] = rv;
+                    bpScratch_[static_cast<size_t>(k)] = bpRing_[idx];
+                    sumSq += static_cast<double>(rv) * static_cast<double>(rv);
                 }
-                const float rms = std::sqrt(sumSq / static_cast<float>(winSize));
+                const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(winSize)));
                 const float hopSec = static_cast<float>(hopSize_ / sr_);
-                updatePitchTarget(rms >= gateLin, params, hopSec, externalExtraSemitones, telemetry);
+                updatePitchTarget(rms >= gateLin, minHz, maxHz, params, hopSec, externalExtraSemitones, telemetry);
             }
 
-            if (params.bypass) {
-                for (int ch = 0; ch < activeCh; ++ch) {
-                    const float y = channels[ch][i] * outGain;
-                    channels[ch][i] = y;
-                    outPeak = std::max(outPeak, std::fabs(y));
-                }
-                continue;
-            }
-
-            // Synthetic vibrato modulation on held notes
+            // Smooth per-sample synthetic vibrato modulation on held notes
             float synthVibSemitones = 0.0f;
-            if (params.vibratoControlPercent > 0.5f && noteHoldSec_ * 1000.0f > params.vibratoOnsetMs) {
-                const float onsetRamp = std::clamp((noteHoldSec_ * 1000.0f - params.vibratoOnsetMs) / 220.0f, 0.0f, 1.0f);
-                const float depthSemis = (params.vibratoControlPercent * 0.01f) * 0.45f * onsetRamp;
-                vibratoPhase_ += 2.0 * kPi * std::clamp(params.vibratoRateHz, 3.0f, 9.0f) / sr_;
-                if (vibratoPhase_ >= 2.0 * kPi) vibratoPhase_ -= 2.0 * kPi;
+            if (activeVoiced_ && params.vibratoControlPercent > 0.5f) {
+                const float onsetMs = std::max(0.0f, params.vibratoOnsetMs);
+                const float onsetRamp = onsetMs <= 1.0f
+                    ? std::clamp(noteHoldSec_ / 0.04f, 0.0f, 1.0f)
+                    : std::clamp((noteHoldSec_ * 1000.0f - onsetMs) / 220.0f, 0.0f, 1.0f);
+                const float depthSemis = (std::min(100.0f, params.vibratoControlPercent) * 0.01f) * 0.45f * onsetRamp;
+                vibratoPhase_ += kTwoPi * std::clamp(static_cast<double>(params.vibratoRateHz), 3.0, 9.0) / sr_;
+                if (vibratoPhase_ >= kTwoPi) vibratoPhase_ -= kTwoPi;
                 synthVibSemitones = static_cast<float>(std::sin(vibratoPhase_)) * depthSemis;
             }
 
-            smoothedRatio_ += smoothCoeff * (targetRatio_ - smoothedRatio_);
-            const float finalRatio = smoothedRatio_ * std::pow(2.0f, synthVibSemitones / 12.0f);
+            smoothedRatio_ += ratioCoeff * (targetRatio_ - smoothedRatio_);
+            const float finalRatio = std::clamp(
+                smoothedRatio_ * std::pow(2.0f, synthVibSemitones / 12.0f), 0.5f, 2.0f);
 
             const float formantComp = params.formantPreserve
                 ? (-lastShiftSemitones_ * 0.45f + params.formantShiftSemitones)
                 : params.formantShiftSemitones;
 
-            for (int ch = 0; ch < activeCh; ++ch) {
-                const float dry = channels[ch][i];
-                const float wet = shifters_[static_cast<size_t>(ch)].processSample(dry, finalRatio, formantComp);
-                const float y = (dry * (1.0f - wetMix) + wet * wetMix) * outGain;
-                channels[ch][i] = y;
-                outPeak = std::max(outPeak, std::fabs(y));
-            }
+            shifter_.processFrame(
+                channels, activeCh, i, finalRatio, wetMix, outGain,
+                formantComp, activePeriod_, activeVoiced_, params.bypass, outPeak);
         }
 
         if (telemetry != nullptr) {
@@ -646,13 +1202,36 @@ public:
     }
 
 private:
-    void updatePitchTarget(bool aboveGate, const TunerParamsSnapshot& params, float hopSec,
+    void updatePitchTarget(bool aboveGate, float minHz, float maxHz,
+                           const TunerParamsSnapshot& params, float hopSec,
                            float extraSemitones, AtomicTelemetry* telemetry) noexcept {
-        float minHz = 105.0f, maxHz = 680.0f;
-        getRangeBoundsHz(static_cast<VocalRange>(params.inputType), minHz, maxHz);
+        PitchEstimate est;
+        if (aboveGate) {
+            est = detector_.estimateStreaming(
+                rawScratch_.data(), bpScratch_.data(), detector_.windowSize(), minHz, maxHz);
+        }
 
-        if (!aboveGate) {
+        if (!aboveGate || !est.voiced) {
+            if (aboveGate && lockedTargetMidi_ >= 0 && hangoverFrames_ < 2) {
+                ++hangoverFrames_;
+                activeVoiced_ = true;
+                const float totalShift = std::clamp(
+                    currentShiftSemis_ + params.transposeSemitones + extraSemitones, -12.0f, 12.0f);
+                lastShiftSemitones_ = totalShift;
+                targetRatio_ = std::pow(2.0f, totalShift / 12.0f);
+                return;
+            }
+
+            lockedTargetMidi_ = -1;
+            candidateMidi_ = -1;
+            candidateStreak_ = 0;
+            hangoverFrames_ = 0;
             noteHoldSec_ = 0.0f;
+            slowMidi_ = 0.0f;
+            activeVoiced_ = false;
+            currentShiftSemis_ *= std::exp(-hopSec / 0.018f);
+            lastShiftSemitones_ = currentShiftSemis_;
+            targetRatio_ = std::pow(2.0f, std::clamp(currentShiftSemis_, -12.0f, 12.0f) / 12.0f);
             if (telemetry != nullptr) {
                 telemetry->signalDetected.store(false, std::memory_order_relaxed);
                 telemetry->confidence.store(0.0f, std::memory_order_relaxed);
@@ -660,59 +1239,90 @@ private:
             return;
         }
 
-        const PitchEstimate est = detector_.estimate(
-            analysisScratch_.data(), static_cast<int>(analysisScratch_.size()), minHz, maxHz);
-
-        if (!est.voiced) {
-            if (telemetry != nullptr) {
-                telemetry->signalDetected.store(false, std::memory_order_relaxed);
-                telemetry->confidence.store(0.0f, std::memory_order_relaxed);
-            }
-            return;
-        }
-
+        hangoverFrames_ = 0;
         const float rawMidi = freqToMidi(est.freqHz, params.referencePitchHz);
-        if (slowMidi_ <= 1.0f) {
-            slowMidi_ = rawMidi;
-        } else {
-            slowMidi_ += 0.14f * (rawMidi - slowMidi_);
-        }
+        lastVoicedFreq_ = est.freqHz;
+        lastVoicedMidi_ = rawMidi;
+        activeVoiced_ = true;
+        activePeriod_ = static_cast<float>(sr_ / std::max(30.0f, est.freqHz));
 
-        const int targetNote = snapMidiToMask(rawMidi, params.noteMask);
-        if (targetNote == lastTargetMidi_) {
-            noteHoldSec_ += hopSec;
-        } else {
-            lastTargetMidi_ = targetNote;
+        const int qMidi = snapMidiToMask(rawMidi, params.noteMask);
+        if (lockedTargetMidi_ < 0) {
+            lockedTargetMidi_ = qMidi;
+            candidateMidi_ = -1;
+            candidateStreak_ = 0;
             noteHoldSec_ = 0.0f;
+            slowMidi_ = rawMidi;
+            currentShiftSemis_ *= 0.25f;
+        } else if (qMidi != lockedTargetMidi_) {
+            const float dist = std::fabs(rawMidi - static_cast<float>(lockedTargetMidi_));
+            if (qMidi == candidateMidi_) {
+                ++candidateStreak_;
+            } else {
+                candidateMidi_ = qMidi;
+                candidateStreak_ = 1;
+            }
+            if ((dist > 0.62f && candidateStreak_ >= 2) || dist > 1.15f) {
+                const float newDiff = static_cast<float>(qMidi) - rawMidi;
+                lockedTargetMidi_ = qMidi;
+                candidateMidi_ = -1;
+                candidateStreak_ = 0;
+                noteHoldSec_ = 0.0f;
+                slowMidi_ = rawMidi;
+                if (params.retuneSpeedMs > 10.0f && currentShiftSemis_ * newDiff <= 0.0f) {
+                    currentShiftSemis_ *= 0.3f;
+                }
+            } else {
+                noteHoldSec_ += hopSec;
+            }
+        } else {
+            candidateMidi_ = -1;
+            candidateStreak_ = 0;
+            noteHoldSec_ += hopSec;
         }
 
+        const float slowAlpha = 1.0f - std::exp(-hopSec / 0.14f);
+        slowMidi_ += slowAlpha * (rawMidi - slowMidi_);
+
+        const int targetNote = lockedTargetMidi_;
         const float diffSemis = static_cast<float>(targetNote) - rawMidi;
-        const float centErr = (rawMidi - static_cast<float>(targetNote)) * 100.0f;
+        const float centErr = -diffSemis * 100.0f;
 
-        // Flex-Tune: gentle pull on expressive bends far from scale center
+        // Continuous Flex-Tune (smoothstep)
         const float flex = std::clamp(params.flexTunePercent * 0.01f, 0.0f, 1.0f);
-        float correctionStrength = 1.0f;
-        if (flex > 0.01f) {
-            const float normDev = std::clamp(std::fabs(diffSemis) / 0.5f, 0.0f, 1.0f);
-            correctionStrength *= (1.0f - flex * 0.65f * normDev);
+        float strength = 1.0f;
+        if (flex > 0.005f) {
+            const float nd = std::clamp(std::fabs(diffSemis) / 0.5f, 0.0f, 1.0f);
+            strength *= 1.0f - flex * 0.65f * (nd * nd * (3.0f - 2.0f * nd));
         }
 
-        // Humanize: soften retuning on long held notes to keep natural life
+        // Continuous Humanize (softens retune on sustained notes after 150 ms)
         const float humanize = std::clamp(params.humanizePercent * 0.01f, 0.0f, 1.0f);
-        if (humanize > 0.01f && noteHoldSec_ > 0.18f) {
-            const float holdFactor = std::clamp((noteHoldSec_ - 0.18f) / 0.45f, 0.0f, 1.0f);
-            correctionStrength *= (1.0f - humanize * 0.55f * holdFactor);
+        if (humanize > 0.005f && noteHoldSec_ > 0.15f) {
+            const float hold = std::clamp((noteHoldSec_ - 0.15f) / 0.45f, 0.0f, 1.0f);
+            strength *= 1.0f - humanize * 0.55f * hold;
         }
 
-        // Vibrato suppression (< 0): flatten fast pitch oscillation around slowMidi_
-        float shiftSemis = diffSemis * correctionStrength;
+        float targetShift = diffSemis * strength;
         if (params.vibratoControlPercent < -0.5f) {
             const float suppress = std::clamp(-params.vibratoControlPercent * 0.01f, 0.0f, 1.0f);
-            const float fastOsc = rawMidi - slowMidi_;
-            shiftSemis -= fastOsc * suppress * 0.85f;
+            targetShift += (diffSemis - targetShift) * suppress * 0.85f;
         }
 
-        shiftSemis = std::clamp(shiftSemis + params.transposeSemitones + extraSemitones, -12.0f, 12.0f);
+        if (params.retuneSpeedMs <= 0.5f && params.vibratoControlPercent >= 0.0f) {
+            currentShiftSemis_ = targetShift;
+        } else {
+            float tauSec = std::max(0.002f, params.retuneSpeedMs * 0.001f);
+            if (params.vibratoControlPercent < -0.5f) {
+                const float suppress = std::clamp(-params.vibratoControlPercent * 0.01f, 0.0f, 1.0f);
+                tauSec = std::max(0.002f, tauSec * (1.0f - suppress * 0.88f));
+            }
+            const float alpha = 1.0f - std::exp(-hopSec / tauSec);
+            currentShiftSemis_ += alpha * (targetShift - currentShiftSemis_);
+        }
+
+        const float shiftSemis = std::clamp(
+            currentShiftSemis_ + params.transposeSemitones + extraSemitones, -12.0f, 12.0f);
         lastShiftSemitones_ = shiftSemis;
         targetRatio_ = std::pow(2.0f, shiftSemis / 12.0f);
 
@@ -728,21 +1338,31 @@ private:
     }
 
     double sr_ = 48000.0;
+    int winMask_ = 2047;
     int hopSize_ = 256;
+    BiquadBandPass bandPass_;
     YinPitchDetector detector_;
-    std::vector<float> analysisRing_;
-    std::vector<float> analysisScratch_;
+    std::vector<float> rawRing_, bpRing_;
+    std::vector<float> rawScratch_, bpScratch_;
     int ringWrite_ = 0;
     int samplesSinceAnalysis_ = 0;
-    std::vector<GranularPitchShifterChannel> shifters_;
+    PitchSyncShifter shifter_;
 
     float smoothedRatio_ = 1.0f;
     float targetRatio_ = 1.0f;
+    float currentShiftSemis_ = 0.0f;
     float slowMidi_ = 0.0f;
-    int lastTargetMidi_ = 0;
+    int lockedTargetMidi_ = -1;
+    int candidateMidi_ = -1;
+    int candidateStreak_ = 0;
+    int hangoverFrames_ = 0;
     float noteHoldSec_ = 0.0f;
     double vibratoPhase_ = 0.0;
     float lastShiftSemitones_ = 0.0f;
+    float lastVoicedFreq_ = 0.0f;
+    float lastVoicedMidi_ = 0.0f;
+    bool activeVoiced_ = false;
+    float activePeriod_ = 218.0f;
 };
 
 struct OfflineAnalysisResult {
@@ -763,42 +1383,82 @@ inline OfflineAnalysisResult analyzeMonoBufferOffline(
     out.sampleRate = std::max(8000.0, sampleRate);
     out.totalSamples = std::max<int64_t>(0, numSamples);
 
-    const int winSize = out.sampleRate >= 88200.0 ? 2048 : 1024;
-    const int hop = winSize / 4;
+    const int winSize = out.sampleRate >= 88200.0 ? 4096 : 2048;
+    const int hop = out.sampleRate >= 88200.0 ? 512 : 256;
     out.hopSamples = hop;
     if (mono == nullptr || numSamples < winSize) return out;
 
-    YinPitchDetector det;
-    det.prepare(out.sampleRate, winSize);
-    float minHz = 105.0f, maxHz = 680.0f;
+    float minHz = 92.0f, maxHz = 740.0f;
     getRangeBoundsHz(range, minHz, maxHz);
     const float gateLin = dbToGain(gateDb);
 
+    // Continuous band-pass pre-filter (with zero-mean even-mirror warmup)
+    std::vector<float> bpMono(static_cast<size_t>(numSamples));
+    BiquadBandPass bp;
+    bp.prepare(out.sampleRate);
+    bp.configure(minHz, maxHz);
+    const int64_t warmLen = std::min<int64_t>(512, numSamples - 1);
+    for (int64_t i = warmLen; i >= 1; --i) {
+        (void)bp.processSample(static_cast<double>(mono[i]));
+    }
+    for (int64_t i = 0; i < numSamples; ++i) {
+        bpMono[static_cast<size_t>(i)] = bp.processSample(static_cast<double>(mono[i]));
+    }
+
+    YinPitchDetector det;
+    det.prepare(out.sampleRate, winSize);
+
     std::vector<float> allVoicedMidi;
+    std::vector<float> allWeights;
     const size_t approxFrames = static_cast<size_t>((numSamples - winSize) / hop + 1);
     out.frames.reserve(approxFrames);
     allVoicedMidi.reserve(approxFrames);
+    allWeights.reserve(approxFrames);
 
     for (int64_t pos = 0; pos + winSize <= numSamples; pos += hop) {
-        float sumSq = 0.0f;
+        double sumSq = 0.0;
         for (int k = 0; k < winSize; ++k) {
-            const float s = mono[pos + k];
+            const double s = static_cast<double>(mono[pos + k]);
             sumSq += s * s;
         }
-        const float rms = std::sqrt(sumSq / static_cast<float>(winSize));
+        const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(winSize)));
         PitchFrame f;
         f.sampleIndex = pos + winSize / 2;
         f.rms = rms;
         if (rms >= gateLin) {
-            const PitchEstimate est = det.estimate(mono + pos, winSize, minHz, maxHz);
+            const PitchEstimate est = det.estimateStreaming(
+                mono + pos, bpMono.data() + pos, winSize, minHz, maxHz);
             if (est.voiced) {
                 f.voiced = true;
                 f.midi = freqToMidi(est.freqHz, referenceHz);
                 f.confidence = est.confidence;
                 allVoicedMidi.push_back(f.midi);
+                allWeights.push_back(est.confidence * est.confidence);
             }
+        } else {
+            det.reset();
         }
         out.frames.push_back(f);
+    }
+
+    // 3-frame median smoothing on contiguous voiced contours before segmentation
+    if (out.frames.size() >= 3) {
+        std::vector<float> smoothed(out.frames.size());
+        for (size_t i = 0; i < out.frames.size(); ++i) smoothed[i] = out.frames[i].midi;
+        for (size_t i = 1; i + 1 < out.frames.size(); ++i) {
+            if (out.frames[i - 1].voiced && out.frames[i].voiced && out.frames[i + 1].voiced) {
+                float a = out.frames[i - 1].midi;
+                float b = out.frames[i].midi;
+                float c = out.frames[i + 1].midi;
+                if (a > b) std::swap(a, b);
+                if (b > c) std::swap(b, c);
+                if (a > b) std::swap(a, b);
+                smoothed[i] = b;
+            }
+        }
+        for (size_t i = 0; i < out.frames.size(); ++i) {
+            if (out.frames[i].voiced) out.frames[i].midi = smoothed[i];
+        }
     }
 
     // Group contiguous voiced frames within 0.65 semitones into note segments
@@ -865,7 +1525,7 @@ inline OfflineAnalysisResult analyzeMonoBufferOffline(
         flushSegment(out.frames.back().sampleIndex + hop);
     }
 
-    out.detectedKey = detectKeyFromMidiSamples(allVoicedMidi);
+    out.detectedKey = detectKeyFromMidiSamples(allVoicedMidi, &allWeights);
     return out;
 }
 

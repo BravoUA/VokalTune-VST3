@@ -22,15 +22,28 @@ export interface ScaleDefinition {
 }
 
 export const SCALES: ScaleDefinition[] = [
-  { id: 'chromatic', label: 'Хроматичний (усі 12 нот)', intervals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
-  { id: 'major', label: 'Мажор (Ionian)', intervals: [0, 2, 4, 5, 7, 9, 11] },
-  { id: 'natural_minor', label: 'Натуральний мінор (Aeolian)', intervals: [0, 2, 3, 5, 7, 8, 10] },
+  { id: 'chromatic', label: 'Хроматичний', intervals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
+  { id: 'major', label: 'Мажор', intervals: [0, 2, 4, 5, 7, 9, 11] },
+  { id: 'natural_minor', label: 'Мінор', intervals: [0, 2, 3, 5, 7, 8, 10] },
   { id: 'harmonic_minor', label: 'Гармонійний мінор', intervals: [0, 2, 3, 5, 7, 8, 11] },
   { id: 'melodic_minor', label: 'Мелодійний мінор', intervals: [0, 2, 3, 5, 7, 9, 11] },
-  { id: 'dorian', label: 'Доричний (Dorian)', intervals: [0, 2, 3, 5, 7, 9, 10] },
-  { id: 'phrygian', label: 'Фригійський (Phrygian)', intervals: [0, 1, 3, 5, 7, 8, 10] },
-  { id: 'minor_pentatonic', label: 'Пентатоніка мінорна', intervals: [0, 3, 5, 7, 10] },
-  { id: 'major_pentatonic', label: 'Пентатоніка мажорна', intervals: [0, 2, 4, 7, 9] },
+  { id: 'dorian', label: 'Доричний', intervals: [0, 2, 3, 5, 7, 9, 10] },
+  { id: 'phrygian', label: 'Фригійський', intervals: [0, 1, 3, 5, 7, 8, 10] },
+  { id: 'minor_pentatonic', label: 'Мінорна пентатоніка', intervals: [0, 3, 5, 7, 10] },
+  { id: 'major_pentatonic', label: 'Мажорна пентатоніка', intervals: [0, 2, 4, 7, 9] },
+];
+
+// Put plain Major and Minor first in dropdowns while keeping SCALES index order for presets/VST3/JSFX
+export const SCALE_DISPLAY_ORDER: ScaleDefinition[] = [
+  SCALES[1], // Мажор
+  SCALES[2], // Мінор
+  SCALES[0], // Хроматичний
+  SCALES[3], // Гармонійний мінор
+  SCALES[4], // Мелодійний мінор
+  SCALES[7], // Мінорна пентатоніка
+  SCALES[8], // Мажорна пентатоніка
+  SCALES[5], // Доричний
+  SCALES[6], // Фригійський
 ];
 
 export function buildNoteMask(rootNote: number, scaleId: ScaleId): boolean[] {
@@ -94,9 +107,9 @@ export function quantizeMidiToMask(midiFloat: number, mask: boolean[]): {
   };
 }
 
-// Krumhansl-Schmuckler pitch-class key profiles for automatic vocal key detection
-const MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-const MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+// Blended Krumhansl-Schmuckler & Temperley (2007) pitch-class profiles for modern pop/vocal melodies
+const MAJOR_PROFILE = [5.68, 2.11, 3.59, 2.08, 4.44, 3.80, 2.24, 5.01, 2.19, 3.52, 2.10, 2.94];
+const MINOR_PROFILE = [5.83, 2.41, 3.51, 4.98, 2.31, 3.49, 2.25, 4.74, 3.84, 2.48, 3.31, 2.86];
 
 function pearsonCorrelation(a: number[], b: number[]): number {
   const n = a.length;
@@ -123,17 +136,27 @@ function pearsonCorrelation(a: number[], b: number[]): number {
 }
 
 export function detectKeyFromMidiSamples(
-  midiValues: number[]
+  midiValues: number[],
+  weights?: number[]
 ): { rootNote: number; scaleId: 'major' | 'natural_minor'; confidence: number } | null {
   if (midiValues.length < 4) return null;
   const hist = new Array<number>(12).fill(0);
-  for (const m of midiValues) {
-    if (!Number.isFinite(m) || m <= 0) continue;
-    const pc = ((Math.round(m) % 12) + 12) % 12;
-    hist[pc] += 1;
+  let validCount = 0;
+  for (let i = 0; i < midiValues.length; i++) {
+    const m = midiValues[i];
+    if (!Number.isFinite(m) || m < 24 || m > 108) continue;
+    const nearest = Math.round(m);
+    const dev = m - nearest;
+    // Down-weight transient out-of-tune glides far from semitone centers
+    const tuningWeight = Math.exp(-(dev * dev) / 0.12);
+    const userWeight = weights && Number.isFinite(weights[i]) ? Math.max(0.1, weights[i]) : 1;
+    const pc = ((nearest % 12) + 12) % 12;
+    hist[pc] += tuningWeight * userWeight;
+    validCount++;
   }
+  if (validCount < 4) return null;
   const total = hist.reduce((s, v) => s + v, 0);
-  if (total < 4) return null;
+  if (total <= 1e-6) return null;
 
   let bestScore = -Infinity;
   let secondScore = -Infinity;
@@ -161,6 +184,6 @@ export function detectKeyFromMidiSamples(
   }
 
   const margin = Math.max(0, bestScore - secondScore);
-  const confidence = Math.round(Math.max(40, Math.min(99, bestScore * 75 + margin * 40)));
+  const confidence = Math.round(Math.max(40, Math.min(99, bestScore * 72 + margin * 48)));
   return { rootNote: bestRoot, scaleId: bestScale, confidence };
 }

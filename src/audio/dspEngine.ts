@@ -14,225 +14,35 @@ import {
   freqToMidiFloat,
   midiToFreq,
   midiToNoteName,
-  quantizeMidiToMask,
 } from './musicTheory';
+import {
+  BiquadBandPass,
+  detectPitchYIN,
+  getVocalRangeBounds,
+  maskArrayToBitmask,
+  PitchCorrectionTracker,
+  PitchSyncShifter,
+  StreamingPYinDetector,
+} from './pitchCore';
 import {
   encodeAudioBufferToWavBlob,
   encodeWavBlob,
   mergeFloat32Chunks,
 } from './wavEncoder';
+import { WORKLET_CODE } from './workletSource';
 
-const WORKLET_CODE = `
-class VokalTunePitchProcessor extends AudioWorkletProcessor {
-  static get parameterDescriptors() {
-    return [
-      { name: 'pitchRatio', defaultValue: 1.0, minValue: 0.25, maxValue: 4.0, automationRate: 'k-rate' },
-      { name: 'wetMix', defaultValue: 1.0, minValue: 0.0, maxValue: 1.0, automationRate: 'k-rate' },
-      { name: 'gateGain', defaultValue: 1.0, minValue: 0.0, maxValue: 1.0, automationRate: 'k-rate' }
-    ];
-  }
+export { detectPitchYIN };
 
-  constructor() {
-    super();
-    this.bufSize = 8192;
-    this.buffer = new Float32Array(this.bufSize);
-    this.writeIdx = 0;
-    this.phase = 0;
-    this.grainSize = 1536;
-    this.smoothedRatio = 1.0;
-    this.smoothedGate = 1.0;
-  }
-
-  readSample(delaySamples) {
-    let idx = this.writeIdx - delaySamples;
-    while (idx < 0) idx += this.bufSize;
-    while (idx >= this.bufSize) idx -= this.bufSize;
-    const i0 = Math.floor(idx);
-    const i1 = (i0 + 1) % this.bufSize;
-    const frac = idx - i0;
-    return this.buffer[i0] * (1 - frac) + this.buffer[i1] * frac;
-  }
-
-  process(inputs, outputs, parameters) {
-    const input = inputs[0];
-    const output = outputs[0];
-    if (!input || !input[0] || !output || !output[0]) return true;
-
-    const inCh = input[0];
-    const outCh0 = output[0];
-    const outCh1 = output[1];
-    const targetRatio = parameters.pitchRatio[0];
-    const wetMix = parameters.wetMix[0];
-    const targetGate = parameters.gateGain[0];
-
-    for (let i = 0; i < inCh.length; i++) {
-      this.smoothedRatio += (targetRatio - this.smoothedRatio) * 0.004;
-      this.smoothedGate += (targetGate - this.smoothedGate) * 0.01;
-
-      const dry = inCh[i] * this.smoothedGate;
-      this.buffer[this.writeIdx] = dry;
-
-      // Dual-tap Hann-windowed granular pitch shifter
-      const rateDelta = (1.0 - this.smoothedRatio) / this.grainSize;
-      this.phase += rateDelta;
-      if (this.phase >= 1.0) this.phase -= 1.0;
-      if (this.phase < 0.0) this.phase += 1.0;
-
-      const phaseA = this.phase;
-      const phaseB = (this.phase + 0.5) % 1.0;
-
-      const delayA = phaseA * this.grainSize + 32;
-      const delayB = phaseB * this.grainSize + 32;
-
-      const winA = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * phaseA));
-      const winB = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * phaseB));
-
-      const wet = this.readSample(delayA) * winA + this.readSample(delayB) * winB;
-      const mixed = dry * (1.0 - wetMix) + wet * wetMix;
-
-      outCh0[i] = mixed;
-      if (outCh1) outCh1[i] = mixed;
-
-      this.writeIdx = (this.writeIdx + 1) % this.bufSize;
-    }
-
-    return true;
-  }
-}
-registerProcessor('vokaltune-pitch-processor', VokalTunePitchProcessor);
-
-class VokalTuneRecorderProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.active = false;
-    this.chunkSize = 4096;
-    this.buffer = new Float32Array(this.chunkSize);
-    this.offset = 0;
-
-    this.port.onmessage = (e) => {
-      if (e.data && e.data.type === 'start') {
-        this.offset = 0;
-        this.active = true;
-      } else if (e.data && e.data.type === 'stop') {
-        if (this.active && this.offset > 0) {
-          const tail = this.buffer.slice(0, this.offset);
-          this.port.postMessage({ type: 'chunk', samples: tail }, [tail.buffer]);
-        }
-        this.offset = 0;
-        this.active = false;
-        this.port.postMessage({ type: 'done' });
-      }
-    };
-  }
-
-  process(inputs) {
-    if (!this.active) return true;
-    const input = inputs[0];
-    if (!input || !input[0]) return true;
-    const ch = input[0];
-    for (let i = 0; i < ch.length; i++) {
-      this.buffer[this.offset++] = ch[i];
-      if (this.offset >= this.chunkSize) {
-        const out = this.buffer;
-        this.port.postMessage({ type: 'chunk', samples: out }, [out.buffer]);
-        this.buffer = new Float32Array(this.chunkSize);
-        this.offset = 0;
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('vokaltune-recorder-processor', VokalTuneRecorderProcessor);
-`;
-
-export function detectPitchYIN(
-  buffer: Float32Array,
-  sampleRate: number,
-  minFreq = 105,
-  maxFreq = 680
-): { freq: number; confidence: number; rmsDb: number } {
-  let sumSq = 0;
-  let zeroCrossings = 0;
-  for (let i = 0; i < buffer.length; i++) {
-    sumSq += buffer[i] * buffer[i];
-    if (i > 0 && ((buffer[i] >= 0 && buffer[i - 1] < 0) || (buffer[i] < 0 && buffer[i - 1] >= 0))) {
-      zeroCrossings++;
-    }
-  }
-  const rms = Math.sqrt(sumSq / buffer.length);
-  const rmsDb = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
-  const zcr = zeroCrossings / buffer.length;
-
-  // Reject silence and unvoiced breath/sibilant consonants (s, sh, f, t)
-  if (rms < 0.005 || zcr > 0.24) {
-    return { freq: 0, confidence: 0, rmsDb };
-  }
-
-  const halfLen = Math.floor(buffer.length / 2);
-  const minTau = Math.max(2, Math.floor(sampleRate / maxFreq));
-  const maxTau = Math.min(halfLen - 2, Math.floor(sampleRate / minFreq));
-  if (maxTau <= minTau) {
-    return { freq: 0, confidence: 0, rmsDb };
-  }
-
-  const diff = new Float32Array(maxTau + 1);
-  for (let tau = 1; tau <= maxTau; tau++) {
-    let acc = 0;
-    for (let i = 0; i < halfLen; i++) {
-      const d = buffer[i] - buffer[i + tau];
-      acc += d * d;
-    }
-    diff[tau] = acc;
-  }
-
-  const cmndf = new Float32Array(maxTau + 1);
-  cmndf[0] = 1;
-  let runningSum = 0;
-  for (let tau = 1; tau <= maxTau; tau++) {
-    runningSum += diff[tau];
-    cmndf[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
-  }
-
-  const threshold = 0.16;
-  let bestTau = -1;
-  for (let tau = minTau; tau < maxTau; tau++) {
-    if (cmndf[tau] < threshold) {
-      while (tau + 1 < maxTau && cmndf[tau + 1] < cmndf[tau]) {
-        tau++;
-      }
-      bestTau = tau;
-      break;
-    }
-  }
-
-  if (bestTau === -1) {
-    let minVal = 1.0;
-    for (let tau = minTau; tau <= maxTau; tau++) {
-      if (cmndf[tau] < minVal) {
-        minVal = cmndf[tau];
-        bestTau = tau;
-      }
-    }
-    if (minVal > 0.38) {
-      return { freq: 0, confidence: 1 - minVal, rmsDb };
-    }
-  }
-
-  // Parabolic interpolation for sub-sample precision
-  let refinedTau = bestTau;
-  if (bestTau > minTau && bestTau < maxTau) {
-    const s0 = cmndf[bestTau - 1];
-    const s1 = cmndf[bestTau];
-    const s2 = cmndf[bestTau + 1];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-6) {
-      refinedTau = bestTau + (s2 - s0) / denom;
-    }
-  }
-
-  const freq = sampleRate / refinedTau;
-  const confidence = Math.max(0, Math.min(1, 1 - cmndf[bestTau]));
-  return { freq, confidence, rmsDb };
+interface WorkletTelemetrySnapshot {
+  signalDetected: boolean;
+  inputLevelDb: number;
+  detectedFreqHz: number;
+  detectedMidiFloat: number;
+  targetMidiNote: number;
+  centError: number;
+  correctedMidi: number;
+  confidence: number;
+  pitchRatio: number;
 }
 
 function makeSaturationCurve(drivePercent: number): Float32Array<ArrayBuffer> {
@@ -253,7 +63,6 @@ export class VokalTuneDspEngine {
   private workletNode: AudioWorkletNode | null = null;
   private inputAnalyser: AnalyserNode | null = null;
   private outputAnalyser: AnalyserNode | null = null;
-  private inputBuffer: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(2048 * 4));
   private outputBuffer: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(2048 * 4));
 
   // Formant filter bank (3-formant vocal tract shaping)
@@ -307,15 +116,20 @@ export class VokalTuneDspEngine {
   private recordingStartMs = 0;
   private recorderStopResolver: (() => void) | null = null;
 
-  // Smoothing & tracking state
-  private smoothedTargetMidi = 69;
+  // Telemetry & note-capture state streamed from the AudioWorklet thread
   private lastPitchRatio = 1.0;
-  private recentFreqs: number[] = [];
-  private lockedTargetMidi: number | null = null;
-  private candidateMidi: number | null = null;
-  private candidateStreak = 0;
   private startTimeMs = 0;
-  private lastFrameMs = 0;
+  private workletTelemetry: WorkletTelemetrySnapshot = {
+    signalDetected: false,
+    inputLevelDb: -60,
+    detectedFreqHz: 0,
+    detectedMidiFloat: 0,
+    targetMidiNote: 0,
+    centError: 0,
+    correctedMidi: 0,
+    confidence: 0,
+    pitchRatio: 1.0,
+  };
   private activeNoteTrack: {
     midiNote: number;
     startSec: number;
@@ -357,7 +171,13 @@ export class VokalTuneDspEngine {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: 'max',
       });
+      this.workletNode.port.onmessage = (e: MessageEvent) => {
+        if (!e.data || e.data.type !== 'telemetry' || !e.data.data || !this.isRunning) return;
+        this.handleWorkletTelemetry(e.data.data as WorkletTelemetrySnapshot);
+      };
 
       // Formant bank
       this.formant1 = this.ctx.createBiquadFilter();
@@ -486,14 +306,9 @@ export class VokalTuneDspEngine {
 
     const now = this.ctx.currentTime;
 
-    if (this.workletNode) {
-      const wetParam = this.workletNode.parameters.get('wetMix');
-      if (wetParam) {
-        wetParam.setTargetAtTime(tuner.bypass ? 0 : tuner.dryWetMix / 100, now, 0.003);
-      }
-    }
+    this.syncWorkletSettings();
 
-    // Formant shift & preservation
+    // Formant shift & preservation (0 dB when unshifted)
     this.updateFormantFilters(this.lastPitchRatio);
 
     if (this.deEsser) {
@@ -565,26 +380,129 @@ export class VokalTuneDspEngine {
     }
   }
 
+  private syncWorkletSettings() {
+    if (!this.workletNode) return;
+    const t = this.tunerSettings;
+    this.workletNode.port.postMessage({
+      type: 'settings',
+      settings: {
+        bypass: t.bypass,
+        inputType: t.inputType ?? 'alto_tenor',
+        noteBitmask: maskArrayToBitmask(t.customNoteMask),
+        retuneSpeedMs: t.retuneSpeedMs,
+        humanizePercent: t.humanizePercent,
+        flexTunePercent: t.flexTunePercent,
+        inputGateDb: t.inputGateDb,
+        dryWetMix: t.dryWetMix,
+        vibratoControlPercent: t.vibratoControlPercent ?? 0,
+        vibratoRateHz: t.vibratoRateHz ?? 5.5,
+        vibratoOnsetMs: t.vibratoOnsetMs ?? 180,
+        transposeSemitones: t.transposeSemitones ?? 0,
+        referencePitchHz: t.referencePitchHz ?? 440,
+      },
+    });
+  }
+
+  private resetWorkletState() {
+    this.lastPitchRatio = 1.0;
+    this.workletTelemetry = {
+      signalDetected: false,
+      inputLevelDb: -60,
+      detectedFreqHz: 0,
+      detectedMidiFloat: 0,
+      targetMidiNote: 0,
+      centError: 0,
+      correctedMidi: 0,
+      confidence: 0,
+      pitchRatio: 1.0,
+    };
+    this.workletNode?.port.postMessage({ type: 'reset' });
+  }
+
+  private handleWorkletTelemetry(snap: WorkletTelemetrySnapshot) {
+    this.workletTelemetry = snap;
+    this.lastPitchRatio = Math.max(0.5, Math.min(2.0, snap.pitchRatio || 1.0));
+    this.updateFormantFilters(this.lastPitchRatio);
+
+    const elapsedSec = Math.max(0, (performance.now() - this.startTimeMs) / 1000);
+    if (snap.signalDetected && snap.targetMidiNote > 0) {
+      const vel = Math.max(40, Math.min(127, Math.round(((snap.inputLevelDb + 48) / 48) * 110 + 17)));
+      if (!this.activeNoteTrack || this.activeNoteTrack.midiNote !== snap.targetMidiNote) {
+        this.finalizeActiveNote(elapsedSec);
+        this.activeNoteTrack = {
+          midiNote: snap.targetMidiNote,
+          startSec: elapsedSec,
+          lastSeenSec: elapsedSec,
+          centSum: snap.centError,
+          count: 1,
+          peakVel: vel,
+        };
+      } else {
+        this.activeNoteTrack.lastSeenSec = elapsedSec;
+        this.activeNoteTrack.centSum += snap.centError;
+        this.activeNoteTrack.count += 1;
+        this.activeNoteTrack.peakVel = Math.max(this.activeNoteTrack.peakVel, vel);
+      }
+    } else {
+      this.finalizeActiveNote(elapsedSec);
+    }
+
+    const displayCorrected =
+      snap.signalDetected
+        ? this.tunerSettings.bypass || this.abCompareMode === 'before'
+          ? snap.detectedMidiFloat
+          : snap.correctedMidi
+        : null;
+
+    this.pitchHistory.push({
+      timeSec: elapsedSec,
+      rawMidi: snap.signalDetected ? snap.detectedMidiFloat : null,
+      correctedMidi: displayCorrected,
+      confidence: snap.confidence,
+    });
+    if (this.pitchHistory.length > 260) {
+      this.pitchHistory.shift();
+    }
+  }
+
+  private computeFormantParams(
+    pitchRatio: number,
+    tuner: TunerSettings
+  ): { totalRatio: number; g1: number; g2: number; g3: number } {
+    const clampedRatio = Math.max(0.5, Math.min(2.0, pitchRatio || 1.0));
+    const manualSt = tuner.formantShiftSemitones;
+    const manualRatio = Math.pow(2, manualSt / 12);
+    const compRatio = tuner.formantPreserve ? 1 / clampedRatio : 1;
+    const totalRatio = Math.max(0.5, Math.min(2.0, manualRatio * compRatio));
+    if (tuner.bypass) {
+      return { totalRatio: 1, g1: 0, g2: 0, g3: 0 };
+    }
+    const pitchShiftSt = Math.abs(Math.log2(clampedRatio) * 12);
+    const effectiveAmt =
+      Math.abs(manualSt) + (tuner.formantPreserve ? pitchShiftSt * 0.55 : 0);
+    if (effectiveAmt < 0.05) {
+      return { totalRatio, g1: 0, g2: 0, g3: 0 };
+    }
+    const scale = Math.min(1, effectiveAmt / 6);
+    const extra = Math.abs(manualSt) * 0.22;
+    return {
+      totalRatio,
+      g1: 2.0 * scale + extra,
+      g2: 2.4 * scale + extra * 1.15,
+      g3: 1.3 * scale,
+    };
+  }
+
   private updateFormantFilters(pitchRatio: number) {
     if (!this.ctx || !this.formant1 || !this.formant2 || !this.formant3) return;
     const now = this.ctx.currentTime;
-    const manualRatio = Math.pow(2, this.tunerSettings.formantShiftSemitones / 12);
-    const compRatio = this.tunerSettings.formantPreserve ? 1 / Math.max(0.5, pitchRatio) : 1;
-    const totalRatio = Math.max(0.5, Math.min(2.0, manualRatio * compRatio));
-
-    this.formant1.frequency.setTargetAtTime(520 * totalRatio, now, 0.025);
-    this.formant2.frequency.setTargetAtTime(1480 * totalRatio, now, 0.025);
-    this.formant3.frequency.setTargetAtTime(2550 * totalRatio, now, 0.025);
-
-    const active =
-      !this.tunerSettings.bypass &&
-      (Math.abs(this.tunerSettings.formantShiftSemitones) > 0.1 ||
-        this.tunerSettings.formantPreserve);
-
-    const fShiftAmt = Math.abs(this.tunerSettings.formantShiftSemitones);
-    this.formant1.gain.setTargetAtTime(active ? 2.5 + fShiftAmt * 0.25 : 0, now, 0.025);
-    this.formant2.gain.setTargetAtTime(active ? 3.0 + fShiftAmt * 0.3 : 0, now, 0.025);
-    this.formant3.gain.setTargetAtTime(active ? 1.8 : 0, now, 0.025);
+    const fp = this.computeFormantParams(pitchRatio, this.tunerSettings);
+    this.formant1.frequency.setTargetAtTime(520 * fp.totalRatio, now, 0.025);
+    this.formant2.frequency.setTargetAtTime(1480 * fp.totalRatio, now, 0.025);
+    this.formant3.frequency.setTargetAtTime(2550 * fp.totalRatio, now, 0.025);
+    this.formant1.gain.setTargetAtTime(fp.g1, now, 0.025);
+    this.formant2.gain.setTargetAtTime(fp.g2, now, 0.025);
+    this.formant3.gain.setTargetAtTime(fp.g3, now, 0.025);
   }
 
   public async start(mode: InputSourceMode): Promise<void> {
@@ -593,7 +511,8 @@ export class VokalTuneDspEngine {
     this.activeSourceMode = mode;
     this.isRunning = true;
     this.startTimeMs = performance.now();
-    this.lastFrameMs = this.startTimeMs;
+    this.resetWorkletState();
+    this.syncWorkletSettings();
 
     if (mode === 'mic') {
       const audioConstraints: MediaTrackConstraints = {
@@ -667,19 +586,16 @@ export class VokalTuneDspEngine {
     const sr = buf.sampleRate;
     const ch0 = buf.getChannelData(0);
     const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
-    const winSize = 2048;
+    const winSize = sr >= 88200 ? 4096 : 2048;
+    if (buf.length < winSize) return null;
     const win = new Float32Array(winSize);
-    const maxSamples = 64;
-    const step = Math.max(winSize, Math.floor((buf.length - winSize) / maxSamples));
-    const inputType = this.tunerSettings.inputType ?? 'alto_tenor';
-    const [minFreq, maxFreq] =
-      inputType === 'soprano'
-        ? [165, 1020]
-        : inputType === 'low_male'
-          ? [72, 420]
-          : [105, 680];
+    const maxSamples = 120;
+    const step = Math.max(winSize >> 1, Math.floor((buf.length - winSize) / maxSamples));
+    const [minFreq, maxFreq] = getVocalRangeBounds(this.tunerSettings.inputType);
     const refHz = this.tunerSettings.referencePitchHz ?? 440;
+    const detector = new StreamingPYinDetector(sr, winSize);
     const midiSamples: number[] = [];
+    const weights: number[] = [];
 
     for (let pos = 0; pos + winSize <= buf.length; pos += step) {
       if (ch1) {
@@ -687,12 +603,13 @@ export class VokalTuneDspEngine {
       } else {
         win.set(ch0.subarray(pos, pos + winSize));
       }
-      const { freq, confidence, rmsDb } = detectPitchYIN(win, sr, minFreq, maxFreq);
-      if (rmsDb >= -42 && freq >= minFreq && confidence > 0.78) {
-        midiSamples.push(freqToMidiFloat(freq, refHz));
+      const est = detector.estimate(win, minFreq, maxFreq, false);
+      if (est.voiced && est.rmsDb >= -46 && est.confidence > 0.65) {
+        midiSamples.push(freqToMidiFloat(est.freqHz, refHz));
+        weights.push(est.confidence * est.confidence);
       }
     }
-    return detectKeyFromMidiSamples(midiSamples);
+    return detectKeyFromMidiSamples(midiSamples, weights);
   }
 
   private startFileSourceFrom(ctx: AudioContext, offsetSec: number) {
@@ -731,6 +648,7 @@ export class VokalTuneDspEngine {
     this.fileStartOffsetSec = clamped;
 
     if (this.isRunning && this.activeSourceMode === 'file' && this.ctx) {
+      this.resetWorkletState();
       this.startFileSourceFrom(this.ctx, clamped);
     }
     return clamped;
@@ -960,6 +878,7 @@ export class VokalTuneDspEngine {
   public stop() {
     this.isRunning = false;
     this.finalizeActiveNote((performance.now() - this.startTimeMs) / 1000);
+    this.resetWorkletState();
     this.stopSourcesOnly();
   }
 
@@ -1032,190 +951,14 @@ export class VokalTuneDspEngine {
       };
     }
 
-    const nowMs = performance.now();
-    const dtSec = Math.max(0.005, (nowMs - this.lastFrameMs) / 1000);
-    this.lastFrameMs = nowMs;
-    const elapsedSec = (nowMs - this.startTimeMs) / 1000;
-
-    this.inputAnalyser.getFloatTimeDomainData(this.inputBuffer);
+    const snap = this.workletTelemetry;
     this.outputAnalyser.getFloatTimeDomainData(this.outputBuffer);
-
-    const inputType = this.tunerSettings.inputType ?? 'alto_tenor';
-    const [minFreq, maxFreq] =
-      inputType === 'soprano'
-        ? [165, 1020]
-        : inputType === 'low_male'
-          ? [72, 420]
-          : [105, 680];
-
-    const { freq, confidence, rmsDb } = detectPitchYIN(
-      this.inputBuffer,
-      sampleRate,
-      minFreq,
-      maxFreq
-    );
-
     let outSumSq = 0;
     for (let i = 0; i < this.outputBuffer.length; i++) {
       outSumSq += this.outputBuffer[i] * this.outputBuffer[i];
     }
     const outRms = Math.sqrt(outSumSq / this.outputBuffer.length);
     const outDb = outRms > 1e-6 ? Math.max(-60, 20 * Math.log10(outRms)) : -60;
-
-    const gateOpen = rmsDb >= this.tunerSettings.inputGateDb;
-    const signalDetected = gateOpen && freq >= minFreq && confidence > 0.78;
-
-    if (this.workletNode) {
-      const gateParam = this.workletNode.parameters.get('gateGain');
-      if (gateParam) {
-        gateParam.setTargetAtTime(gateOpen ? 1.0 : 0.0, this.ctx.currentTime, 0.015);
-      }
-    }
-
-    let detectedMidiFloat = 0;
-    let targetMidiNote = 0;
-    let centError = 0;
-    let correctedMidi = 0;
-
-    if (signalDetected) {
-      // 3-frame median filter to eliminate single-frame octave glitches
-      this.recentFreqs.push(freq);
-      if (this.recentFreqs.length > 3) this.recentFreqs.shift();
-      const sorted = [...this.recentFreqs].sort((a, b) => a - b);
-      const medianFreq = sorted[Math.floor(sorted.length / 2)];
-
-      const refHz = this.tunerSettings.referencePitchHz ?? 440;
-      detectedMidiFloat = freqToMidiFloat(medianFreq, refHz);
-      const q = quantizeMidiToMask(detectedMidiFloat, this.tunerSettings.customNoteMask);
-
-      // Note-change hysteresis so border pitches do not rapidly warble between notes
-      if (this.lockedTargetMidi === null) {
-        this.lockedTargetMidi = q.targetMidi;
-      } else if (q.targetMidi !== this.lockedTargetMidi) {
-        const distFromLocked = Math.abs(detectedMidiFloat - this.lockedTargetMidi);
-        if (q.targetMidi === this.candidateMidi) {
-          this.candidateStreak += 1;
-        } else {
-          this.candidateMidi = q.targetMidi;
-          this.candidateStreak = 1;
-        }
-        if (distFromLocked > 0.64 || this.candidateStreak >= 2) {
-          this.lockedTargetMidi = q.targetMidi;
-          this.candidateStreak = 0;
-        }
-      } else {
-        this.candidateMidi = null;
-        this.candidateStreak = 0;
-      }
-
-      targetMidiNote = this.lockedTargetMidi;
-      centError = (detectedMidiFloat - targetMidiNote) * 100;
-
-      // Apply Flex-Tune & Humanize: keep subtle natural vibrato/drift around note center
-      const flexAmount = this.tunerSettings.flexTunePercent / 100;
-      const humanizeAmount = this.tunerSettings.humanizePercent / 100;
-      let preservedOffset =
-        Math.abs(centError) < 25 ? (centError / 100) * (flexAmount * 0.45 + humanizeAmount * 0.25) : 0;
-
-      const vibPct = this.tunerSettings.vibratoControlPercent ?? 0;
-      let vibratoOffset = 0;
-
-      if (vibPct < 0) {
-        // Suppress existing vocal wobble/vibrato proportionally
-        const suppress = Math.min(1, Math.abs(vibPct) / 100);
-        preservedOffset *= 1 - suppress;
-      } else if (vibPct > 0) {
-        // Synthesize musical vocal vibrato after onset delay on sustained note
-        const addAmount = Math.min(1, vibPct / 100);
-        const noteAgeMs = this.activeNoteTrack
-          ? Math.max(0, (elapsedSec - this.activeNoteTrack.startSec) * 1000)
-          : 0;
-        const onsetMs = Math.max(10, this.tunerSettings.vibratoOnsetMs ?? 180);
-        const onsetGain = Math.min(1, noteAgeMs / onsetMs);
-        const rateHz = this.tunerSettings.vibratoRateHz ?? 5.5;
-        const depthSemitones = addAmount * 0.45; // up to ±45 cents
-        vibratoOffset =
-          Math.sin(2 * Math.PI * rateHz * elapsedSec) * depthSemitones * onsetGain;
-      }
-
-      const transposeSt = this.tunerSettings.transposeSemitones ?? 0;
-      const goalMidi = targetMidiNote + transposeSt + preservedOffset + vibratoOffset;
-
-      // Retune speed exponential smoothing (tightened when suppressing, responsive when adding vibrato)
-      let tauSec = Math.max(0.002, this.tunerSettings.retuneSpeedMs / 1000);
-      if (vibPct < 0) {
-        const suppress = Math.min(1, Math.abs(vibPct) / 100);
-        tauSec = Math.max(0.002, tauSec * (1 - suppress * 0.85));
-      } else if (vibPct > 0) {
-        tauSec = Math.min(tauSec, 0.015);
-      }
-
-      const alpha = 1 - Math.exp(-dtSec / tauSec);
-      if (Math.abs(this.smoothedTargetMidi - goalMidi) > 6) {
-        this.smoothedTargetMidi = goalMidi;
-      } else {
-        this.smoothedTargetMidi += (goalMidi - this.smoothedTargetMidi) * alpha;
-      }
-
-      correctedMidi =
-        this.tunerSettings.bypass || this.abCompareMode === 'before'
-          ? detectedMidiFloat
-          : this.smoothedTargetMidi;
-      // Keep pitchRatio locked to smoothedTargetMidi even during bypass so punch-in mid-note is instantaneous
-      const ratio = Math.pow(2, (this.smoothedTargetMidi - detectedMidiFloat) / 12);
-
-      this.lastPitchRatio = Math.max(0.5, Math.min(2.0, ratio));
-
-      if (this.workletNode) {
-        const ratioParam = this.workletNode.parameters.get('pitchRatio');
-        if (ratioParam) {
-          ratioParam.setTargetAtTime(this.lastPitchRatio, this.ctx.currentTime, 0.006);
-        }
-      }
-      this.updateFormantFilters(this.lastPitchRatio);
-
-      // Update MIDI note capture
-      const vel = Math.max(40, Math.min(127, Math.round(((rmsDb + 48) / 48) * 110 + 17)));
-      if (!this.activeNoteTrack || this.activeNoteTrack.midiNote !== targetMidiNote) {
-        this.finalizeActiveNote(elapsedSec);
-        this.activeNoteTrack = {
-          midiNote: targetMidiNote,
-          startSec: elapsedSec,
-          lastSeenSec: elapsedSec,
-          centSum: centError,
-          count: 1,
-          peakVel: vel,
-        };
-      } else {
-        this.activeNoteTrack.lastSeenSec = elapsedSec;
-        this.activeNoteTrack.centSum += centError;
-        this.activeNoteTrack.count += 1;
-        this.activeNoteTrack.peakVel = Math.max(this.activeNoteTrack.peakVel, vel);
-      }
-    } else {
-      this.recentFreqs = [];
-      this.candidateMidi = null;
-      this.candidateStreak = 0;
-      this.lockedTargetMidi = null;
-      this.finalizeActiveNote(elapsedSec);
-      // Pass unvoiced breaths and consonants cleanly at 1.0 ratio without pitch artifacts
-      if (this.workletNode) {
-        const ratioParam = this.workletNode.parameters.get('pitchRatio');
-        if (ratioParam) {
-          ratioParam.setTargetAtTime(1.0, this.ctx.currentTime, 0.012);
-        }
-      }
-    }
-
-    this.pitchHistory.push({
-      timeSec: elapsedSec,
-      rawMidi: signalDetected ? detectedMidiFloat : null,
-      correctedMidi: signalDetected ? correctedMidi : null,
-      confidence,
-    });
-    if (this.pitchHistory.length > 260) {
-      this.pitchHistory.shift();
-    }
 
     const gainReductionDb =
       this.abCompareMode === 'after' &&
@@ -1224,18 +967,19 @@ export class VokalTuneDspEngine {
         ? Number(Math.abs(this.compressor.reduction).toFixed(1))
         : 0;
 
+    const signalDetected = snap.signalDetected;
     return {
       signalDetected,
-      inputLevelDb: Math.max(-60, Number(rmsDb.toFixed(1))),
+      inputLevelDb: Math.max(-60, Number(snap.inputLevelDb.toFixed(1))),
       outputLevelDb: Number(outDb.toFixed(1)),
       gainReductionDb,
-      detectedFreqHz: signalDetected ? Number(freq.toFixed(1)) : 0,
-      detectedMidiFloat,
-      targetMidiNote,
-      centError: signalDetected ? Number(centError.toFixed(1)) : 0,
-      noteName: signalDetected ? midiToNoteName(detectedMidiFloat) : '—',
-      targetNoteName: signalDetected ? midiToNoteName(targetMidiNote) : '—',
-      confidence: Number((confidence * 100).toFixed(0)),
+      detectedFreqHz: signalDetected ? Number(snap.detectedFreqHz.toFixed(1)) : 0,
+      detectedMidiFloat: signalDetected ? snap.detectedMidiFloat : 0,
+      targetMidiNote: signalDetected ? snap.targetMidiNote : 0,
+      centError: signalDetected ? Number(snap.centError.toFixed(1)) : 0,
+      noteName: signalDetected ? midiToNoteName(snap.detectedMidiFloat) : '—',
+      targetNoteName: signalDetected ? midiToNoteName(snap.targetMidiNote) : '—',
+      confidence: Number((snap.confidence * 100).toFixed(0)),
       latencyMs: totalLatencyMs,
       cpuLoadPercent,
       lufsIntegrated: Number(Math.max(-60, outDb - 1.8).toFixed(1)),
@@ -1446,48 +1190,51 @@ export class VokalTuneDspEngine {
 
     const tuner = this.tunerSettings;
     const mastering = this.masteringSettings;
-    const inputType = tuner.inputType ?? 'alto_tenor';
-    const [minFreq, maxFreq] =
-      inputType === 'soprano'
-        ? [165, 1020]
-        : inputType === 'low_male'
-          ? [72, 420]
-          : [105, 680];
+    const [minFreq, maxFreq] = getVocalRangeBounds(tuner.inputType);
 
-    const hopSize = 256;
-    const winSize = 2048;
-    const analysisWin = new Float32Array(winSize);
+    const winSize = sampleRate >= 88200 ? 4096 : 2048;
+    const hopSize = sampleRate >= 88200 ? 512 : 256;
     const dtSec = hopSize / sampleRate;
 
-    // Granular pitch-shifter state matching WORKLET_CODE
-    const bufSize = 8192;
-    const grainSize = 1536;
-    const ring0 = new Float32Array(bufSize);
-    const ring1 = numChannels > 1 ? new Float32Array(bufSize) : null;
+    // Continuous band-pass pre-filter across the mono analysis signal (zero per-hop transients)
+    const bpMono = new Float32Array(totalSamples);
+    const bandPass = new BiquadBandPass(sampleRate);
+    bandPass.configure(minFreq, maxFreq);
+    const warmLen = Math.min(512, totalSamples - 1);
+    for (let i = warmLen; i >= 1; i--) {
+      bandPass.processSample(monoIn[i]);
+    }
+    for (let i = 0; i < totalSamples; i++) {
+      bpMono[i] = bandPass.processSample(monoIn[i]);
+    }
+
+    const detector = new StreamingPYinDetector(sampleRate, winSize);
+    const tracker = new PitchCorrectionTracker(sampleRate);
+    const shifter = new PitchSyncShifter(sampleRate);
+    const latency = shifter.latencySamples;
+    const trackerSettings = {
+      referencePitchHz: tuner.referencePitchHz ?? 440,
+      noteBitmask: maskArrayToBitmask(tuner.customNoteMask),
+      retuneSpeedMs: tuner.retuneSpeedMs,
+      humanizePercent: tuner.humanizePercent,
+      flexTunePercent: tuner.flexTunePercent,
+      vibratoControlPercent: tuner.vibratoControlPercent ?? 0,
+      vibratoRateHz: tuner.vibratoRateHz ?? 5.5,
+      vibratoOnsetMs: tuner.vibratoOnsetMs ?? 180,
+      transposeSemitones: tuner.transposeSemitones ?? 0,
+    };
+
+    const rawWin = new Float32Array(winSize);
+    const bpWin = new Float32Array(winSize);
     const shifted0 = new Float32Array(totalSamples);
     const shifted1 = numChannels > 1 ? new Float32Array(totalSamples) : null;
 
-    let writeIdx = 0;
-    let phase = 0;
     let smoothedRatio = 1.0;
     let smoothedGate = 1.0;
+    const ratioCoeff = 1 - Math.exp(-1 / (sampleRate * 0.0015));
+    const gateAttack = 1 - Math.exp(-1 / (sampleRate * 0.004));
+    const gateRelease = 1 - Math.exp(-1 / (sampleRate * 0.025));
 
-    const readRing = (ring: Float32Array, delaySamples: number): number => {
-      let idx = writeIdx - delaySamples;
-      while (idx < 0) idx += bufSize;
-      while (idx >= bufSize) idx -= bufSize;
-      const i0 = Math.floor(idx);
-      const i1 = (i0 + 1) % bufSize;
-      const frac = idx - i0;
-      return ring[i0] * (1 - frac) + ring[i1] * frac;
-    };
-
-    // Pitch-tracking state
-    let recentFreqs: number[] = [];
-    let lockedTargetMidi: number | null = null;
-    let candidateMidi: number | null = null;
-    let candidateStreak = 0;
-    let smoothedTargetMidi = 69;
     let activeNote: {
       midiNote: number;
       startSec: number;
@@ -1516,129 +1263,45 @@ export class VokalTuneDspEngine {
       activeNote = null;
     };
 
-    // Scheduled formant ratios per hop for OfflineAudioContext
     const formantSchedule: Array<{ time: number; ratio: number }> = [];
     const wetMix = tuner.bypass ? 0 : tuner.dryWetMix / 100;
     let hopIndex = 0;
 
     for (let pos = 0; pos < totalSamples; pos += hopSize) {
       const copyLen = Math.min(winSize, totalSamples - pos);
-      analysisWin.fill(0);
-      analysisWin.set(monoIn.subarray(pos, pos + copyLen), 0);
+      rawWin.fill(0);
+      bpWin.fill(0);
+      rawWin.set(monoIn.subarray(pos, pos + copyLen), 0);
+      bpWin.set(bpMono.subarray(pos, pos + copyLen), 0);
 
-      const { freq, confidence, rmsDb } = detectPitchYIN(
-        analysisWin,
-        sampleRate,
-        minFreq,
-        maxFreq
-      );
-
+      const est = detector.estimate(rawWin, minFreq, maxFreq, true, bpWin);
       const elapsedSec = pos / sampleRate;
-      const gateOpen = rmsDb >= tuner.inputGateDb;
-      const signalDetected = gateOpen && freq >= minFreq && confidence > 0.78;
+      const gateOpen = est.rmsDb >= tuner.inputGateDb;
+      const step = tracker.step(gateOpen, est, dtSec, trackerSettings);
 
-      let targetRatio = 1.0;
-
-      if (signalDetected) {
-        recentFreqs.push(freq);
-        if (recentFreqs.length > 3) recentFreqs.shift();
-        const sorted = [...recentFreqs].sort((a, b) => a - b);
-        const medianFreq = sorted[Math.floor(sorted.length / 2)];
-
-        const refHz = tuner.referencePitchHz ?? 440;
-        const detectedMidiFloat = freqToMidiFloat(medianFreq, refHz);
-        const q = quantizeMidiToMask(detectedMidiFloat, tuner.customNoteMask);
-
-        if (lockedTargetMidi === null) {
-          lockedTargetMidi = q.targetMidi;
-        } else if (q.targetMidi !== lockedTargetMidi) {
-          const distFromLocked = Math.abs(detectedMidiFloat - lockedTargetMidi);
-          if (q.targetMidi === candidateMidi) {
-            candidateStreak += 1;
-          } else {
-            candidateMidi = q.targetMidi;
-            candidateStreak = 1;
-          }
-          if (distFromLocked > 0.64 || candidateStreak >= 2) {
-            lockedTargetMidi = q.targetMidi;
-            candidateStreak = 0;
-          }
-        } else {
-          candidateMidi = null;
-          candidateStreak = 0;
-        }
-
-        const targetMidiNote = lockedTargetMidi;
-        const centError = (detectedMidiFloat - targetMidiNote) * 100;
-
-        const vel = Math.max(40, Math.min(127, Math.round(((rmsDb + 48) / 48) * 110 + 17)));
-        if (!activeNote || activeNote.midiNote !== targetMidiNote) {
+      if (step.voiced) {
+        const vel = Math.max(40, Math.min(127, Math.round(((est.rmsDb + 48) / 48) * 110 + 17)));
+        if (!activeNote || activeNote.midiNote !== step.targetMidiNote) {
           flushOfflineNote();
           activeNote = {
-            midiNote: targetMidiNote,
+            midiNote: step.targetMidiNote,
             startSec: elapsedSec,
             lastSeenSec: elapsedSec,
-            centSum: centError,
+            centSum: step.centError,
             count: 1,
             peakVel: vel,
           };
         } else {
           activeNote.lastSeenSec = elapsedSec;
-          activeNote.centSum += centError;
+          activeNote.centSum += step.centError;
           activeNote.count += 1;
           activeNote.peakVel = Math.max(activeNote.peakVel, vel);
         }
-
-        const flexAmount = tuner.flexTunePercent / 100;
-        const humanizeAmount = tuner.humanizePercent / 100;
-        let preservedOffset =
-          Math.abs(centError) < 25
-            ? (centError / 100) * (flexAmount * 0.45 + humanizeAmount * 0.25)
-            : 0;
-
-        const vibPct = tuner.vibratoControlPercent ?? 0;
-        let vibratoOffset = 0;
-        if (vibPct < 0) {
-          const suppress = Math.min(1, Math.abs(vibPct) / 100);
-          preservedOffset *= 1 - suppress;
-        } else if (vibPct > 0) {
-          const addAmount = Math.min(1, vibPct / 100);
-          const noteAgeMs = Math.max(0, (elapsedSec - activeNote.startSec) * 1000);
-          const onsetMs = Math.max(10, tuner.vibratoOnsetMs ?? 180);
-          const onsetGain = Math.min(1, noteAgeMs / onsetMs);
-          const rateHz = tuner.vibratoRateHz ?? 5.5;
-          vibratoOffset =
-            Math.sin(2 * Math.PI * rateHz * elapsedSec) * (addAmount * 0.45) * onsetGain;
-        }
-
-        const transposeSt = tuner.transposeSemitones ?? 0;
-        const goalMidi = targetMidiNote + transposeSt + preservedOffset + vibratoOffset;
-        let tauSec = Math.max(0.002, tuner.retuneSpeedMs / 1000);
-        if (vibPct < 0) {
-          const suppress = Math.min(1, Math.abs(vibPct) / 100);
-          tauSec = Math.max(0.002, tauSec * (1 - suppress * 0.85));
-        } else if (vibPct > 0) {
-          tauSec = Math.min(tauSec, 0.015);
-        }
-
-        const alpha = 1 - Math.exp(-dtSec / tauSec);
-        if (Math.abs(smoothedTargetMidi - goalMidi) > 6) {
-          smoothedTargetMidi = goalMidi;
-        } else {
-          smoothedTargetMidi += (goalMidi - smoothedTargetMidi) * alpha;
-        }
-
-        const rawRatio = Math.pow(2, (smoothedTargetMidi - detectedMidiFloat) / 12);
-        targetRatio = Math.max(0.5, Math.min(2.0, rawRatio));
       } else {
-        recentFreqs = [];
-        candidateMidi = null;
-        candidateStreak = 0;
-        lockedTargetMidi = null;
         flushOfflineNote();
-        targetRatio = 1.0;
       }
 
+      const targetRatio = step.pitchRatio;
       const targetGate = gateOpen ? 1.0 : 0.0;
       if (hopIndex % 4 === 0 && tuner.formantPreserve && !tuner.bypass) {
         formantSchedule.push({ time: elapsedSec, ratio: targetRatio });
@@ -1646,50 +1309,35 @@ export class VokalTuneDspEngine {
 
       const hopEnd = Math.min(totalSamples, pos + hopSize);
       for (let i = pos; i < hopEnd; i++) {
-        smoothedRatio += (targetRatio - smoothedRatio) * 0.004;
-        smoothedGate += (targetGate - smoothedGate) * 0.01;
+        const gCoeff = targetGate > smoothedGate ? gateAttack : gateRelease;
+        smoothedGate += (targetGate - smoothedGate) * gCoeff;
+        smoothedRatio += (targetRatio - smoothedRatio) * ratioCoeff;
 
-        const dry0 = ch0In[i] * smoothedGate;
-        ring0[writeIdx] = dry0;
+        const in0 = ch0In[i] * smoothedGate;
+        const in1 = ch1In ? ch1In[i] * smoothedGate : in0;
+        shifter.processSample(in0, in1, smoothedRatio, wetMix, step.periodSamples, step.voiced);
 
-        let dry1 = 0;
-        if (ring1 && ch1In) {
-          dry1 = ch1In[i] * smoothedGate;
-          ring1[writeIdx] = dry1;
+        const outIdx = i - latency;
+        if (outIdx >= 0) {
+          shifted0[outIdx] = shifter.outL;
+          if (shifted1) shifted1[outIdx] = shifter.outR;
         }
-
-        if (wetMix > 0.0001) {
-          const rateDelta = (1.0 - smoothedRatio) / grainSize;
-          phase += rateDelta;
-          if (phase >= 1.0) phase -= 1.0;
-          if (phase < 0.0) phase += 1.0;
-
-          const phaseA = phase;
-          const phaseB = (phase + 0.5) % 1.0;
-          const delayA = phaseA * grainSize + 32;
-          const delayB = phaseB * grainSize + 32;
-          const winA = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * phaseA));
-          const winB = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * phaseB));
-
-          const wet0 = readRing(ring0, delayA) * winA + readRing(ring0, delayB) * winB;
-          shifted0[i] = dry0 * (1.0 - wetMix) + wet0 * wetMix;
-
-          if (shifted1 && ring1) {
-            const wet1 = readRing(ring1, delayA) * winA + readRing(ring1, delayB) * winB;
-            shifted1[i] = dry1 * (1.0 - wetMix) + wet1 * wetMix;
-          }
-        } else {
-          shifted0[i] = dry0;
-          if (shifted1) shifted1[i] = dry1;
-        }
-
-        writeIdx = (writeIdx + 1) % bufSize;
       }
 
       hopIndex++;
       if (hopIndex % 240 === 0) {
         onProgress?.(Math.min(82, Math.round((pos / totalSamples) * 82)));
         await new Promise((r) => window.setTimeout(r, 0));
+      }
+    }
+
+    // Flush the remaining latency tail so the exported file stays sample-aligned with the original
+    for (let i = 0; i < latency; i++) {
+      shifter.processSample(0, 0, smoothedRatio, wetMix, 0, false);
+      const outIdx = totalSamples - latency + i;
+      if (outIdx >= 0 && outIdx < totalSamples) {
+        shifted0[outIdx] = shifter.outL;
+        if (shifted1) shifted1[outIdx] = shifter.outR;
       }
     }
 
@@ -1719,25 +1367,22 @@ export class VokalTuneDspEngine {
     formant3.type = 'peaking';
     formant3.Q.value = 3.0;
 
-    const manualRatio = Math.pow(2, tuner.formantShiftSemitones / 12);
-    const formantActive =
-      !tuner.bypass &&
-      (Math.abs(tuner.formantShiftSemitones) > 0.1 || tuner.formantPreserve);
-    const fShiftAmt = Math.abs(tuner.formantShiftSemitones);
-
-    formant1.frequency.setValueAtTime(520 * manualRatio, 0);
-    formant2.frequency.setValueAtTime(1480 * manualRatio, 0);
-    formant3.frequency.setValueAtTime(2550 * manualRatio, 0);
-    formant1.gain.setValueAtTime(formantActive ? 2.5 + fShiftAmt * 0.25 : 0, 0);
-    formant2.gain.setValueAtTime(formantActive ? 3.0 + fShiftAmt * 0.3 : 0, 0);
-    formant3.gain.setValueAtTime(formantActive ? 1.8 : 0, 0);
+    const initFp = this.computeFormantParams(1.0, tuner);
+    formant1.frequency.setValueAtTime(520 * initFp.totalRatio, 0);
+    formant2.frequency.setValueAtTime(1480 * initFp.totalRatio, 0);
+    formant3.frequency.setValueAtTime(2550 * initFp.totalRatio, 0);
+    formant1.gain.setValueAtTime(initFp.g1, 0);
+    formant2.gain.setValueAtTime(initFp.g2, 0);
+    formant3.gain.setValueAtTime(initFp.g3, 0);
 
     for (const item of formantSchedule) {
-      const compRatio = tuner.formantPreserve ? 1 / Math.max(0.5, item.ratio) : 1;
-      const totalRatio = Math.max(0.5, Math.min(2.0, manualRatio * compRatio));
-      formant1.frequency.setTargetAtTime(520 * totalRatio, item.time, 0.025);
-      formant2.frequency.setTargetAtTime(1480 * totalRatio, item.time, 0.025);
-      formant3.frequency.setTargetAtTime(2550 * totalRatio, item.time, 0.025);
+      const fp = this.computeFormantParams(item.ratio, tuner);
+      formant1.frequency.setTargetAtTime(520 * fp.totalRatio, item.time, 0.025);
+      formant2.frequency.setTargetAtTime(1480 * fp.totalRatio, item.time, 0.025);
+      formant3.frequency.setTargetAtTime(2550 * fp.totalRatio, item.time, 0.025);
+      formant1.gain.setTargetAtTime(fp.g1, item.time, 0.025);
+      formant2.gain.setTargetAtTime(fp.g2, item.time, 0.025);
+      formant3.gain.setTargetAtTime(fp.g3, item.time, 0.025);
     }
 
     const deEsser = offlineCtx.createBiquadFilter();

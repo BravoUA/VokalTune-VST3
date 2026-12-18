@@ -38,8 +38,8 @@ inline const juce::StringArray& noteNames() {
 inline const juce::StringArray& scaleNames() {
     static const juce::StringArray names{
         "Chromatic",
-        "Major (Ionian)",
-        "Natural Minor (Aeolian)",
+        "Major",
+        "Minor",
         "Harmonic Minor",
         "Melodic Minor",
         "Dorian",

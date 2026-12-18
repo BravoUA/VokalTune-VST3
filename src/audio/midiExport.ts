@@ -168,7 +168,7 @@ author:VokalTune Studio
 // Linux:   ~/.config/REAPER/Effects/
 
 slider1:${root}<0,11,1{C,C#,D,D#,E,F,F#,G,G#,A,A#,B}>Key (Root Note)
-slider2:${scaleIdx}<0,8,1{Chromatic,Major,Natural Minor,Harmonic Minor,Melodic Minor,Dorian,Phrygian,Minor Pentatonic,Major Pentatonic}>Scale
+slider2:${scaleIdx}<0,8,1{Chromatic,Major,Minor,Harmonic Minor,Melodic Minor,Dorian,Phrygian,Minor Pentatonic,Major Pentatonic}>Scale
 slider3:${Math.round(tuner.retuneSpeedMs)}<0,400,1>Retune Speed (ms)
 slider4:${Math.round(tuner.humanizePercent)}<0,100,1>Humanize (%)
 slider5:${Math.round(tuner.flexTunePercent)}<0,100,1>Flex-Tune (%)
@@ -190,43 +190,72 @@ out_pin:right output
 @init
 ext_noinit = 0;
 
-ring_size = 8192;
+ring_size = srate >= 88200 ? 16384 : 8192;
 ring_mask = ring_size - 1;
 ring_l = 0;
 ring_r = ring_size;
+ring_m = ring_size * 2;
 
-ana_size = 2048;
+ana_size = srate >= 88200 ? 4096 : 2048;
 ana_mask = ana_size - 1;
-ana_buf = ring_size * 2;
-diff_buf = ana_buf + ana_size;
-cmndf_buf = diff_buf + ana_size;
-scale_mask = cmndf_buf + ana_size;
+half_len = ana_size * 0.5;
+hop_size = srate >= 88200 ? 512 : 256;
 
-hop_size = 256;
-half_len = 1024;
-grain_size = 1536;
+raw_ring = ring_size * 3;
+bp_ring = raw_ring + ana_size;
+ana_lin = bp_ring + ana_size;
+diff_buf = ana_lin + ana_size;
+cmndf_buf = diff_buf + half_len + 4;
+scale_mask = cmndf_buf + half_len + 4;
+med_buf = scale_mask + 12;
 
-pdc_delay = 768;
+min_delay = 8;
+nom_delay = floor(srate * 0.012 + 0.5);
+max_delay = min(ring_size - 64, floor(srate * 0.060 + 0.5));
+pdc_delay = nom_delay;
 pdc_bot_ch = 0;
 pdc_top_ch = 2;
 
 write_idx = 0;
 ana_write = 0;
 hop_cnt = 0;
-phase = 0;
+act_delay = nom_delay;
+idle_delay = nom_delay;
+xfading = 0;
+xfade_pos = 0;
+xfade_len = 128;
+sil_cnt = 0;
+
+// 2nd-order Butterworth HP + LP state for pitch analysis only
+hp_z1 = 0; hp_z2 = 0; lp_z1 = 0; lp_z2 = 0;
+last_hp = -1; last_lp = -1;
+hb0 = 1; hb1 = 0; hb2 = 0; ha1 = 0; ha2 = 0;
+lb0 = 1; lb1 = 0; lb2 = 0; la1 = 0; la2 = 0;
 
 smoothed_ratio = 1.0;
 target_ratio = 1.0;
 smoothed_gate = 0.0;
 target_gate = 0.0;
-smoothed_midi = 69.0;
+cur_shift = 0.0;
+vib_phase = 0.0;
 
-rf0 = 0; rf1 = 0; rf2 = 0; rf_cnt = 0;
+last_voiced_midi = 0;
+last_rms = 0;
+unvoiced_cnt = 999;
+oct_streak = 0;
+pending_oct = 0;
+med_cnt = 0;
+med_idx = 0;
+
 locked_midi = -1;
 cand_midi = -1;
 cand_streak = 0;
+hangover_cnt = 0;
 note_age_sec = 0;
-total_sec = 0;
+act_voiced = 0;
+act_period = srate / 220.0;
+last_period = act_period;
+last_det_midi = 0;
 
 disp_detected = 0;
 disp_midi = 69;
@@ -235,10 +264,33 @@ in_env = 0;
 out_env = 0;
 prev_root = -1;
 prev_scale = -1;
-custom_mask_flag = 1;
 last_mouse_cap = 0;
 
+ratio_coeff = 1.0 - exp(-1.0 / (srate * 0.0015));
+gate_atk = 1.0 - exp(-1.0 / (srate * 0.004));
+gate_rel = 1.0 - exp(-1.0 / (srate * 0.025));
+
 ${maskInitLines}
+
+function update_bp_coeffs(f_min, f_max) local(hp_hz, lp_hz, wh, ch, ah, ia0, wl, cl, al, inv_s2) (
+  hp_hz = max(32, min(srate * 0.15, f_min * 0.72));
+  lp_hz = max(hp_hz * 2.5, min(srate * 0.42, min(f_max * 2.4, 2400)));
+  (abs(hp_hz - last_hp) > 0.25 || abs(lp_hz - last_lp) > 0.25) ? (
+    last_hp = hp_hz;
+    last_lp = lp_hz;
+    inv_s2 = 0.7071067811865475;
+
+    wh = 2.0 * $pi * hp_hz / srate;
+    ch = cos(wh); ah = sin(wh) * inv_s2; ia0 = 1.0 / (1.0 + ah);
+    hb0 = (1.0 + ch) * 0.5 * ia0; hb1 = -(1.0 + ch) * ia0; hb2 = hb0;
+    ha1 = -2.0 * ch * ia0; ha2 = (1.0 - ah) * ia0;
+
+    wl = 2.0 * $pi * lp_hz / srate;
+    cl = cos(wl); al = sin(wl) * inv_s2; ia0 = 1.0 / (1.0 + al);
+    lb0 = (1.0 - cl) * 0.5 * ia0; lb1 = (1.0 - cl) * ia0; lb2 = lb0;
+    la1 = -2.0 * cl * ia0; la2 = (1.0 - al) * ia0;
+  );
+);
 
 function apply_scale_preset(r, sc) local(i) (
   i = 0;
@@ -279,7 +331,7 @@ function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
   !any_on ? (
     floor(mf + 0.5);
   ) : (
-    base = floor(mf);
+    base = floor(mf + 0.5);
     best = base;
     mind = 9999;
     c = base - 12;
@@ -295,20 +347,101 @@ function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
   );
 );
 
-function read_ring(base, delay_samp) local(idx, i0, i1, frac) (
-  idx = write_idx - delay_samp;
-  while (idx < 0) ( idx += ring_size; );
-  i0 = floor(idx) & ring_mask;
-  i1 = (i0 + 1) & ring_mask;
-  frac = idx - floor(idx);
-  base[i0] * (1.0 - frac) + base[i1] * frac;
+// 4-point Cubic Hermite (Catmull-Rom) ring-buffer reader
+function read_hermite(base, delay_samp) local(rp, i1, frac, y0, y1, y2, y3, c1, c2, c3) (
+  rp = write_idx - delay_samp;
+  i1 = floor(rp);
+  frac = rp - i1;
+  y0 = base[(i1 - 1) & ring_mask];
+  y1 = base[i1 & ring_mask];
+  y2 = base[(i1 + 1) & ring_mask];
+  y3 = base[(i1 + 2) & ring_mask];
+  c1 = 0.5 * (y2 - y0);
+  c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+  c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+  ((c3 * frac + c2) * frac + c1) * frac + y1;
 );
 
-function median3(a, b, c) local(t) (
-  a > b ? ( t = a; a = b; b = t; );
-  b > c ? ( t = b; b = c; c = t; );
-  a > b ? ( t = a; a = b; b = t; );
-  b;
+// Exact full-rate YIN difference for a single lag (used for fine parabolic interpolation)
+function exact_diff(tau) local(i, acc, d) (
+  acc = 0;
+  i = 0;
+  loop(half_len,
+    d = ana_lin[i] - ana_lin[i + tau];
+    acc += d * d;
+    i += 1;
+  );
+  acc;
+);
+
+function start_splice(shift_up) local(t0, xf_l, min_span, k, jump, avail, raw_cand, srch, pstep, rb, cb, d, best_d, best_c, kk, lag, a, b, num, ea, eb, corr) (
+  t0 = act_voiced && act_period >= srate / 1200 && act_period <= srate / 55 ? act_period : srate * 0.008;
+  xf_l = floor(max(48, min(srate * 0.012, 0.8 * t0)) + 0.5);
+  min_span = max(1.4 * xf_l, srate * 0.008);
+  k = max(1, ceil(min_span / t0));
+  jump = k * t0;
+  avail = shift_up ? (max_delay - 24 - act_delay) : (act_delay - (min_delay + 24));
+  jump > avail && avail > 32 ? (
+    k = max(1, floor(avail / t0));
+    jump = min(avail, k * t0);
+  );
+  raw_cand = max(min_delay + 8, min(max_delay - 8, shift_up ? act_delay + jump : act_delay - jump));
+
+  // Backward-looking WSOLA micro-correlation refinement
+  best_d = 0;
+  act_voiced && t0 >= 20 ? (
+    srch = min(10, floor(t0 * 0.15));
+    pstep = max(1, floor(t0 / 24));
+    rb = write_idx - floor(act_delay + 0.5);
+    cb = write_idx - floor(raw_cand + 0.5);
+    best_c = -2;
+    d = -srch;
+    while (d <= srch) (
+      (raw_cand + d >= min_delay + 4 && raw_cand + d <= max_delay - 4) ? (
+        num = 0; ea = 0; eb = 0; kk = 0;
+        loop(12,
+          lag = kk * pstep;
+          a = ring_m[(rb - lag) & ring_mask];
+          b = ring_m[(cb - d - lag) & ring_mask];
+          num += a * b; ea += a * a; eb += b * b;
+          kk += 1;
+        );
+        corr = num / (sqrt(ea * eb) + 0.000000000001);
+        corr > best_c ? ( best_c = corr; best_d = d; );
+      );
+      d += 1;
+    );
+  );
+  idle_delay = raw_cand + best_d;
+  xfade_len = xf_l;
+  xfade_pos = 0;
+  xfading = 1;
+);
+
+function median_small(cnt) local(a, b, c, d, e, t) (
+  cnt <= 1 ? med_buf[0] :
+  cnt == 2 ? 0.5 * (med_buf[0] + med_buf[1]) : (
+    a = med_buf[0]; b = med_buf[1]; c = med_buf[2];
+    cnt == 3 ? (
+      a > b ? ( t = a; a = b; b = t; );
+      b > c ? ( t = b; b = c; c = t; );
+      a > b ? ( t = a; a = b; b = t; );
+      b;
+    ) : (
+      d = med_buf[3];
+      e = cnt >= 5 ? med_buf[4] : d;
+      a > b ? ( t = a; a = b; b = t; );
+      d > e ? ( t = d; d = e; e = t; );
+      a > c ? ( t = a; a = c; c = t; );
+      b > c ? ( t = b; b = c; c = t; );
+      a > d ? ( t = a; a = d; d = t; );
+      c > d ? ( t = c; c = d; d = t; );
+      b > e ? ( t = b; b = e; e = t; );
+      b > c ? ( t = b; b = c; c = t; );
+      c > d ? ( t = c; c = d; d = t; );
+      c;
+    );
+  );
 );
 
 function set_note_str(pc) (
@@ -331,12 +464,11 @@ cur_root = floor(slider1 + 0.5);
 cur_scale = floor(slider2 + 0.5);
 (prev_root >= 0 && (cur_root != prev_root || cur_scale != prev_scale)) ? (
   apply_scale_preset(cur_root, cur_scale);
-  custom_mask_flag = 0;
 );
 prev_root = cur_root;
 prev_scale = cur_scale;
 
-retune_ms = max(2.0, slider3);
+retune_ms = max(0.0, slider3);
 humanize_amt = slider4 * 0.01;
 flex_amt = slider5 * 0.01;
 vib_pct = slider6;
@@ -348,12 +480,13 @@ out_lin = 10 ^ (slider13 / 20.0);
 ref_hz = slider12;
 
 slider11 == 1 ? (
-  min_freq = 165; max_freq = 1020;
+  min_freq = 155; max_freq = 1100;
 ) : slider11 == 2 ? (
-  min_freq = 72; max_freq = 420;
+  min_freq = 68; max_freq = 440;
 ) : (
-  min_freq = 105; max_freq = 680;
+  min_freq = 92; max_freq = 740;
 );
+update_bp_coeffs(min_freq, max_freq);
 
 @sample
 in_l = spl0;
@@ -363,191 +496,291 @@ mono = 0.5 * (in_l + in_r);
 abs_in = max(abs(in_l), abs(in_r));
 in_env = abs_in > in_env ? abs_in : in_env * 0.9994;
 
-ana_buf[ana_write] = mono;
+// Continuous 2nd-order Butterworth band-pass on analysis copy only
+hp_out = hb0 * mono + hp_z1;
+hp_z1 = hb1 * mono - ha1 * hp_out + hp_z2;
+hp_z2 = hb2 * mono - ha2 * hp_out;
+lp_out = lb0 * hp_out + lp_z1;
+lp_z1 = lb1 * hp_out - la1 * lp_out + lp_z2;
+lp_z2 = lb2 * hp_out - la2 * lp_out;
+
+raw_ring[ana_write] = mono;
+bp_ring[ana_write] = lp_out;
 ana_write = (ana_write + 1) & ana_mask;
 hop_cnt += 1;
-total_sec += 1.0 / srate;
 
 hop_cnt >= hop_size ? (
   hop_cnt = 0;
   dt_sec = hop_size / srate;
 
-  sum_sq = 0;
-  zc = 0;
-  prev_s = 0;
+  // Linearize band-pass buffer (DC already stripped by Butterworth HPF); compute energy split
+  raw_sum = 0; raw_sq = 0; bp_energy = 0; half_energy = 0;
   i = 0;
-  while (i < ana_size) (
-    s = ana_buf[(ana_write + i) & ana_mask];
-    sum_sq += s * s;
-    i > 0 && ((s >= 0 && prev_s < 0) || (s < 0 && prev_s >= 0)) ? zc += 1;
-    prev_s = s;
-    i += 2;
+  loop(ana_size,
+    idx = (ana_write + i) & ana_mask;
+    rv = raw_ring[idx];
+    bv = bp_ring[idx];
+    raw_sum += rv;
+    raw_sq += rv * rv;
+    ana_lin[i] = bv;
+    be = bv * bv;
+    bp_energy += be;
+    i < half_len ? half_energy += be;
+    i += 1;
   );
-  n_rms = ana_size * 0.5;
-  rms = sqrt(sum_sq / n_rms);
+  raw_mean = raw_sum / ana_size;
+  raw_energy = max(0, raw_sq - raw_sum * raw_mean);
+  rms = sqrt(raw_energy / ana_size);
   rms_db = rms > 0.000001 ? 20.0 * log10(rms) : -96.0;
-  zcr = zc / n_rms;
+  sec_half_energy = bp_energy - half_energy;
+
   gate_open = rms_db >= gate_db;
   target_gate = gate_open ? 1.0 : 0.0;
 
+  det_voiced = 0;
   det_freq = 0;
-  det_conf = 0;
 
-  gate_open && rms >= 0.005 && zcr <= 0.42 ? (
-    min_tau = max(2, floor(srate / max_freq));
-    max_tau = min(half_len - 2, floor(srate / min_freq));
+  // Reject silence, unvoiced fricatives/sibilants/rumble, and half-silent onset/release edges
+  gate_open && rms >= 0.001 && bp_energy >= raw_energy * 0.12 && half_energy >= bp_energy * 0.08 && sec_half_energy >= bp_energy * 0.08 ? (
+    min_tau = max(4, floor(srate / max_freq));
+    max_tau = min(half_len - 2, ceil(srate / min_freq));
     max_tau > min_tau ? (
       run_sum = 0;
       cmndf_buf[0] = 1.0;
+      diff_buf[0] = 0.0;
       tau = 1;
-      while (tau <= max_tau) (
+      n_coarse = half_len * 0.5;
+      while (tau <= max_tau + 1) (
         acc = 0;
         i = 0;
-        while (i < half_len) (
-          d = ana_buf[(ana_write + i) & ana_mask] - ana_buf[(ana_write + i + tau) & ana_mask];
+        // Stride-2 coarse scan is alias-free because ana_lin is low-passed <= 2400 Hz
+        loop(n_coarse,
+          d = ana_lin[i] - ana_lin[i + tau];
           acc += d * d;
-          i += 4;
+          i += 2;
         );
         diff_buf[tau] = acc;
         run_sum += acc;
-        cmndf_buf[tau] = run_sum > 0 ? (acc * tau) / run_sum : 1.0;
+        cmndf_buf[tau] = run_sum > 0.000000000001 ? (acc * tau) / run_sum : 1.0;
         tau += 1;
       );
 
+      // Score all local minima of CMNDF with sub-harmonic penalty & causal continuity
+      has_prev = last_voiced_midi > 0 && unvoiced_cnt <= 6;
+      steady_amp = has_prev && rms > last_rms * 0.55 && rms < last_rms * 1.8;
       best_tau = -1;
+      best_score = -999999;
+      top_emit_midi = 0;
+      top_emit_score = -999999;
+      inv_ln2 = 1.0 / log(2.0);
+      log_tmin = log(min_tau) * inv_ln2;
+
       tau = min_tau;
-      while (tau < max_tau && best_tau < 0) (
-        cmndf_buf[tau] < 0.17 ? (
-          while (tau + 1 < max_tau && cmndf_buf[tau + 1] < cmndf_buf[tau]) ( tau += 1; );
-          best_tau = tau;
+      while (tau <= max_tau) (
+        cv = cmndf_buf[tau];
+        cv < 0.45 && cv <= cmndf_buf[tau - 1] && cv <= cmndf_buf[tau + 1] ? (
+          emit = (1.0 - cv) * 2.6 - 0.08 * (log(tau) * inv_ln2 - log_tmin);
+          // Sub-harmonic penalty (2*T, 3*T)
+          sub2 = floor(tau * 0.5 + 0.5);
+          sub2 >= min_tau ? (
+            ms = min(cmndf_buf[sub2], min(cmndf_buf[max(min_tau, sub2 - 1)], cmndf_buf[min(max_tau, sub2 + 1)]));
+            ms < 0.14 && ms <= cv + 0.035 ? emit -= 0.48;
+          );
+          sub3 = floor(tau / 3.0 + 0.5);
+          sub3 >= min_tau ? (
+            ms = min(cmndf_buf[sub3], min(cmndf_buf[max(min_tau, sub3 - 1)], cmndf_buf[min(max_tau, sub3 + 1)]));
+            ms < 0.14 && ms <= cv + 0.035 ? emit -= 0.48;
+          );
+
+          cmidi = 69.0 + 12.0 * (log((srate / tau) / 440.0) * inv_ln2);
+          emit > top_emit_score ? ( top_emit_score = emit; top_emit_midi = cmidi; );
+          sc = emit;
+          has_prev ? (
+            dl = abs(cmidi - last_voiced_midi);
+            sc -= 0.055 * min(dl, 24.0);
+            (abs(dl - 12.0) < 1.2 || abs(dl - 24.0) < 1.5) && steady_amp ? (
+              !(oct_streak >= 2 && abs(cmidi - pending_oct) < 1.2) ? sc -= 0.85;
+            );
+          );
+          sc > best_score ? ( best_score = sc; best_tau = tau; );
         );
         tau += 1;
       );
 
-      best_tau < 0 ? (
-        min_v = 1.0;
-        tau = min_tau;
-        while (tau <= max_tau) (
-          cmndf_buf[tau] < min_v ? ( min_v = cmndf_buf[tau]; best_tau = tau; );
-          tau += 1;
-        );
-        min_v > 0.36 ? best_tau = -1;
+      has_prev && best_tau > 0 ? (
+        edl = abs(top_emit_midi - last_voiced_midi);
+        (abs(edl - 12.0) < 1.2 || abs(edl - 24.0) < 1.5) ? (
+          abs(top_emit_midi - pending_oct) < 1.2 ? oct_streak += 1 : ( pending_oct = top_emit_midi; oct_streak = 1; );
+        ) : oct_streak = 0;
       );
 
-      best_tau > 0 ? (
-        ref_tau = best_tau;
-        (best_tau > min_tau && best_tau < max_tau) ? (
-          s0 = cmndf_buf[best_tau - 1];
-          s1 = cmndf_buf[best_tau];
-          s2 = cmndf_buf[best_tau + 1];
-          denom = 2.0 * (2.0 * s1 - s2 - s0);
-          abs(denom) > 0.000001 ? ref_tau = best_tau + (s2 - s0) / denom;
+      best_tau > 0 && (1.0 - cmndf_buf[best_tau] * 0.85) >= (has_prev ? 0.56 : 0.62) ? (
+        // Exact full-rate diff refinement + unbiased parabolic interpolation (YIN Step 5)
+        d0 = best_tau > 1 ? exact_diff(best_tau - 1) : exact_diff(best_tau);
+        d1 = exact_diff(best_tau);
+        d2 = best_tau < max_tau ? exact_diff(best_tau + 1) : d1;
+        t_best = best_tau;
+        d0 < d1 && best_tau > 2 ? (
+          t_best = best_tau - 1; d2 = d1; d1 = d0; d0 = exact_diff(t_best - 1);
+        ) : d2 < d1 && best_tau < max_tau - 1 ? (
+          t_best = best_tau + 1; d0 = d1; d1 = d2; d2 = exact_diff(t_best + 1);
         );
-        det_freq = srate / ref_tau;
-        det_conf = max(0.0, min(1.0, 1.0 - cmndf_buf[best_tau]));
+        denom = 2.0 * (d0 - 2.0 * d1 + d2);
+        ref_tau = t_best + (abs(denom) > 0.000000000001 ? max(-0.5, min(0.5, (d0 - d2) / denom)) : 0.0);
+
+        raw_midi = 69.0 + 12.0 * (log((srate / ref_tau) / 440.0) * inv_ln2);
+        last_voiced_midi > 0 && abs(raw_midi - last_voiced_midi) > 5.0 ? ( med_cnt = 0; med_idx = 0; );
+        med_buf[med_idx] = raw_midi;
+        med_idx = (med_idx + 1) % 5;
+        med_cnt < 5 ? med_cnt += 1;
+        out_midi = median_small(med_cnt);
+
+        last_voiced_midi = out_midi;
+        last_rms = rms;
+        unvoiced_cnt = 0;
+        det_freq = 440.0 * (2.0 ^ ((out_midi - 69.0) / 12.0));
+        det_voiced = 1;
       );
     );
   );
 
-  det_freq >= min_freq && det_conf > 0.72 ? (
-    rf0 = rf1; rf1 = rf2; rf2 = det_freq;
-    rf_cnt < 3 ? rf_cnt += 1;
-    med_freq = rf_cnt >= 3 ? median3(rf0, rf1, rf2) : det_freq;
-    det_midi = 69.0 + 12.0 * (log(med_freq / ref_hz) / log(2.0));
+  !det_voiced ? (
+    unvoiced_cnt += 1;
+    unvoiced_cnt > 6 ? ( med_cnt = 0; med_idx = 0; oct_streak = 0; );
+    gate_open && locked_midi >= 0 && hangover_cnt < 2 ? (
+      hangover_cnt += 1;
+      act_voiced = 1;
+      act_period = last_period;
+      target_ratio = 2.0 ^ (max(-12, min(12, cur_shift + transpose_st)) / 12.0);
+    ) : (
+      locked_midi = -1; cand_midi = -1; cand_streak = 0; hangover_cnt = 0;
+      note_age_sec = 0; act_voiced = 0;
+      cur_shift *= exp(-dt_sec / 0.018);
+      target_ratio = 2.0 ^ (max(-12, min(12, cur_shift)) / 12.0);
+      disp_detected = 0;
+    );
+  ) : (
+    hangover_cnt = 0;
+    det_midi = 69.0 + 12.0 * (log(det_freq / ref_hz) / log(2.0));
+    last_det_midi = det_midi;
+    act_voiced = 1;
+    act_period = srate / det_freq;
+    last_period = act_period;
     q_midi = quantize_midi(det_midi);
 
     locked_midi < 0 ? (
-      locked_midi = q_midi;
-      note_age_sec = 0;
+      locked_midi = q_midi; cand_midi = -1; cand_streak = 0; note_age_sec = 0;
+      cur_shift *= 0.25;
     ) : q_midi != locked_midi ? (
       dist_lock = abs(det_midi - locked_midi);
-      q_midi == cand_midi ? ( cand_streak += 1; ) : ( cand_midi = q_midi; cand_streak = 1; );
-      (dist_lock > 0.64 || cand_streak >= 2) ? (
-        locked_midi = q_midi;
-        cand_streak = 0;
-        note_age_sec = 0;
-      ) : (
-        note_age_sec += dt_sec;
-      );
+      q_midi == cand_midi ? cand_streak += 1 : ( cand_midi = q_midi; cand_streak = 1; );
+      ((dist_lock > 0.62 && cand_streak >= 2) || dist_lock > 1.15) ? (
+        new_diff = q_midi - det_midi;
+        locked_midi = q_midi; cand_midi = -1; cand_streak = 0; note_age_sec = 0;
+        retune_ms > 10 && cur_shift * new_diff <= 0 ? cur_shift *= 0.3;
+      ) : note_age_sec += dt_sec;
     ) : (
-      cand_midi = -1;
-      cand_streak = 0;
-      note_age_sec += dt_sec;
+      cand_midi = -1; cand_streak = 0; note_age_sec += dt_sec;
     );
 
-    cent_err = (det_midi - locked_midi) * 100.0;
-    pres_off = abs(cent_err) < 25.0 ? (cent_err * 0.01) * (flex_amt * 0.45 + humanize_amt * 0.25) : 0.0;
+    diff_semis = locked_midi - det_midi;
+    cent_err = -diff_semis * 100.0;
+
+    // Continuous smoothstep Flex-Tune & Humanize
+    strength = 1.0;
+    flex_amt > 0.005 ? (
+      nd = min(1.0, abs(diff_semis) / 0.5);
+      strength *= 1.0 - flex_amt * 0.65 * (nd * nd * (3.0 - 2.0 * nd));
+    );
+    humanize_amt > 0.005 && note_age_sec > 0.15 ? (
+      strength *= 1.0 - humanize_amt * 0.55 * min(1.0, (note_age_sec - 0.15) / 0.45);
+    );
+
+    target_shift = diff_semis * strength;
     vib_off = 0.0;
-
-    vib_pct < 0 ? (
+    vib_pct < -0.5 ? (
       supp = min(1.0, abs(vib_pct) * 0.01);
-      pres_off *= (1.0 - supp);
-    ) : vib_pct > 0 ? (
+      target_shift += (diff_semis - target_shift) * supp * 0.85;
+    ) : vib_pct > 0.5 ? (
       add_a = min(1.0, vib_pct * 0.01);
-      onset_g = min(1.0, note_age_sec / 0.18);
-      vib_off = sin(2.0 * $pi * vib_rate * total_sec) * (add_a * 0.45) * onset_g;
+      onset_g = max(0.0, min(1.0, (note_age_sec - 0.18) / 0.22));
+      vib_phase += 2.0 * $pi * vib_rate * dt_sec;
+      vib_phase >= 2.0 * $pi ? vib_phase -= 2.0 * $pi;
+      vib_off = sin(vib_phase) * (add_a * 0.45) * onset_g;
     );
 
-    goal_midi = locked_midi + transpose_st + pres_off + vib_off;
-    tau_sec = max(0.002, retune_ms * 0.001);
-    vib_pct < 0 ? tau_sec = max(0.002, tau_sec * (1.0 - min(1.0, abs(vib_pct) * 0.01) * 0.85));
-    vib_pct > 0 ? tau_sec = min(tau_sec, 0.015);
-
-    alpha = 1.0 - exp(-dt_sec / tau_sec);
-    abs(smoothed_midi - goal_midi) > 6.0 ? (
-      smoothed_midi = goal_midi;
+    // Smooth shift_semis directly (never absolute MIDI) so leaps never drag in-tune notes
+    retune_ms <= 0.5 && vib_pct >= 0 ? (
+      cur_shift = target_shift;
     ) : (
-      smoothed_midi += (goal_midi - smoothed_midi) * alpha;
+      tau_sec = max(0.002, retune_ms * 0.001);
+      vib_pct < -0.5 ? tau_sec = max(0.002, tau_sec * (1.0 - min(1.0, abs(vib_pct) * 0.01) * 0.88));
+      cur_shift += (target_shift - cur_shift) * (1.0 - exp(-dt_sec / tau_sec));
     );
 
-    raw_ratio = 2.0 ^ ((smoothed_midi - det_midi) / 12.0);
-    target_ratio = max(0.5, min(2.0, raw_ratio));
+    total_shift = max(-12.0, min(12.0, cur_shift + vib_off + transpose_st));
+    target_ratio = 2.0 ^ (total_shift / 12.0);
     disp_detected = 1;
     disp_midi = locked_midi;
     disp_cents = max(-100, min(100, cent_err));
-  ) : (
-    rf_cnt = 0;
-    cand_midi = -1;
-    cand_streak = 0;
-    locked_midi = -1;
-    note_age_sec = 0;
-    target_ratio = 1.0;
-    disp_detected = 0;
   );
 );
 
-smoothed_ratio += (target_ratio - smoothed_ratio) * 0.004;
-smoothed_gate += (target_gate - smoothed_gate) * 0.01;
+smoothed_ratio += (target_ratio - smoothed_ratio) * ratio_coeff;
+g_coeff = target_gate > smoothed_gate ? gate_atk : gate_rel;
+smoothed_gate += (target_gate - smoothed_gate) * g_coeff;
 
 dry_l = in_l * smoothed_gate;
 dry_r = in_r * smoothed_gate;
+dry_m = 0.5 * (dry_l + dry_r);
 ring_l[write_idx] = dry_l;
 ring_r[write_idx] = dry_r;
+ring_m[write_idx] = dry_m;
+
+abs(dry_m) < 0.0001 ? (
+  sil_cnt += 1;
+  sil_cnt == 64 && !xfading ? act_delay = nom_delay;
+) : sil_cnt = 0;
+
+ratio_c = max(0.5, min(2.0, smoothed_ratio));
+del_delta = abs(ratio_c - 1.0) < 0.0004 ? 0.0 : (1.0 - ratio_c);
+
+!xfading && del_delta != 0.0 ? (
+  t0_est = act_voiced && act_period > 20 ? act_period : srate * 0.008;
+  est_xf = floor(max(48, min(srate * 0.012, 0.8 * t0_est)) + 0.5);
+  del_delta < 0.0 ? (
+    act_delay <= min_delay + (ratio_c - 1.0) * est_xf + 16 ? start_splice(1);
+  ) : (
+    act_delay >= max_delay - (1.0 - ratio_c) * est_xf - 16 ? start_splice(0);
+  );
+);
 
 slider14 < 0.5 ? (
-  rate_delta = (1.0 - smoothed_ratio) / grain_size;
-  phase += rate_delta;
-  phase >= 1.0 ? phase -= 1.0;
-  phase < 0.0 ? phase += 1.0;
-
-  ph_a = phase;
-  ph_b = phase + 0.5;
-  ph_b >= 1.0 ? ph_b -= 1.0;
-
-  del_a = ph_a * grain_size + 32.0;
-  del_b = ph_b * grain_size + 32.0;
-  win_a = 0.5 * (1.0 - cos(2.0 * $pi * ph_a));
-  win_b = 0.5 * (1.0 - cos(2.0 * $pi * ph_b));
-
-  wet_l = read_ring(ring_l, del_a) * win_a + read_ring(ring_l, del_b) * win_b;
-  wet_r = read_ring(ring_r, del_a) * win_a + read_ring(ring_r, del_b) * win_b;
-
-  spl0 = (dry_l * (1.0 - wet_mix) + wet_l * wet_mix) * out_lin;
-  spl1 = (dry_r * (1.0 - wet_mix) + wet_r * wet_mix) * out_lin;
+  a_del = max(4, min(ring_size - 4, act_delay));
+  xfading ? (
+    w_idle = 0.5 - 0.5 * cos($pi * (xfade_pos / xfade_len));
+    w_act = 1.0 - w_idle;
+    i_del = max(4, min(ring_size - 4, idle_delay));
+    wet_l = read_hermite(ring_l, a_del) * w_act + read_hermite(ring_l, i_del) * w_idle;
+    wet_r = read_hermite(ring_r, a_del) * w_act + read_hermite(ring_r, i_del) * w_idle;
+  ) : (
+    wet_l = read_hermite(ring_l, a_del);
+    wet_r = read_hermite(ring_r, a_del);
+  );
+  dry_idx = (write_idx - nom_delay) & ring_mask;
+  spl0 = (ring_l[dry_idx] * (1.0 - wet_mix) + wet_l * wet_mix) * out_lin;
+  spl1 = (ring_r[dry_idx] * (1.0 - wet_mix) + wet_r * wet_mix) * out_lin;
 ) : (
   spl0 = in_l;
   spl1 = in_r;
 );
+
+xfading ? (
+  xfade_pos += 1;
+  xfade_pos >= xfade_len ? ( act_delay = idle_delay; xfading = 0; );
+);
+act_delay += del_delta;
+xfading ? idle_delay += del_delta;
 
 write_idx = (write_idx + 1) & ring_mask;
 abs_out = max(abs(spl0), abs(spl1));
