@@ -315,22 +315,30 @@ public:
                 continue;
             }
 
-            float extraSemitones = 0.0f;
-            if (auto analysis = source->tryGetAnalysisResult()) {
-                const int64_t midSample = static_cast<int64_t>(startInSource) + numToRead / 2;
-                for (size_t i = 0; i < analysis->notes.size(); ++i) {
-                    const auto& seg = analysis->notes[i];
-                    if (midSample >= seg.startSample && midSample < seg.startSample + seg.lengthSamples) {
-                        extraSemitones = mod->tryGetNoteOffset(static_cast<int>(i));
-                        break;
-                    }
-                    if (seg.startSample > midSample) break;
-                }
-            }
-
             const int procCh = std::min(buffer.getNumChannels(), tempBuffer_.getNumChannels());
-            engine_.processBlock(tempBuffer_.getArrayOfWritePointers(), procCh, numToRead,
-                                 params, &sharedTelemetry_, extraSemitones);
+            auto analysis = source->tryGetAnalysisResult();
+            constexpr int kSubBlock = 32;
+            float* subPtrs[8]{};
+            const int safeCh = std::min(procCh, 8);
+            for (int off = 0; off < numToRead; off += kSubBlock) {
+                const int subLen = std::min(kSubBlock, numToRead - off);
+                float extraSemitones = 0.0f;
+                if (analysis) {
+                    const int64_t midSample = static_cast<int64_t>(startInSource) + off + subLen / 2;
+                    for (size_t i = 0; i < analysis->notes.size(); ++i) {
+                        const auto& seg = analysis->notes[i];
+                        if (midSample >= seg.startSample && midSample < seg.startSample + seg.lengthSamples) {
+                            extraSemitones = mod->tryGetNoteOffset(static_cast<int>(i));
+                            break;
+                        }
+                        if (seg.startSample > midSample) break;
+                    }
+                }
+                for (int ch = 0; ch < safeCh; ++ch) {
+                    subPtrs[ch] = tempBuffer_.getWritePointer(ch, off);
+                }
+                engine_.processBlock(subPtrs, safeCh, subLen, params, &sharedTelemetry_, extraSemitones);
+            }
 
             if (!didRenderAny) {
                 buffer.clear();

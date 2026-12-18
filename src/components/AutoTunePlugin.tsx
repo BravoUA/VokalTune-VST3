@@ -18,20 +18,35 @@ import type {
   AbCompareMode,
   BufferSize,
   CapturedMidiNote,
+  EditableVocalNote,
+  GraphAnalysisData,
+  HarmonyIntervalDegree,
+  HarmonyVoiceSettings,
   InputSourceMode,
   LiveTelemetry,
   PitchPoint,
+  QualityMode,
   ScaleId,
   TunerSettings,
   VocalInputType,
 } from '../types/studio';
-import { NOTE_NAMES_SHARP, SCALE_DISPLAY_ORDER, SCALES, buildNoteMask } from '../audio/musicTheory';
+import { NOTE_NAMES_SHARP, SCALE_DISPLAY_ORDER, SCALES, buildNoteMask, midiToNoteName } from '../audio/musicTheory';
 import { AbCompareSwitch } from './AbCompareSwitch';
 import { CircularPitchMeter } from './CircularPitchMeter';
+import { GraphModeEditor } from './GraphModeEditor';
 import { PianoScaleKeyboard } from './PianoScaleKeyboard';
 import { PitchCanvas } from './PitchCanvas';
 import { RotaryKnob } from './RotaryKnob';
 import { StudioTooltip } from './StudioTooltip';
+
+const HARMONY_INTERVAL_OPTIONS: Array<{ deg: HarmonyIntervalDegree; label: string }> = [
+  { deg: -7, label: 'Окт ↓' },
+  { deg: -4, label: '-5 (Кв)' },
+  { deg: -2, label: '-3 (Терц)' },
+  { deg: 2, label: '+3 (Терц)' },
+  { deg: 4, label: '+5 (Кв)' },
+  { deg: 7, label: 'Окт ↑' },
+];
 
 export interface QuickTunerPreset {
   id: string;
@@ -143,6 +158,18 @@ interface AutoTunePluginProps {
   onClearSession: () => void;
   onAutoDetectKey: () => void;
   onOpenReaperModal: () => void;
+  // Elite Graph Mode & MIDI props
+  graphAnalysis?: GraphAnalysisData | null;
+  graphNotes?: EditableVocalNote[];
+  onAnalyzeGraphMode?: () => void;
+  onChangeGraphNotes?: (next: EditableVocalNote[], pushUndo?: boolean) => void;
+  onGraphUndo?: () => void;
+  onGraphRedo?: () => void;
+  canGraphUndo?: boolean;
+  canGraphRedo?: boolean;
+  onRenderWithGraphEdits?: () => void;
+  isRenderingFile?: boolean;
+  activeMidiTargetNote?: number | null;
 }
 
 export function AutoTunePlugin({
@@ -166,8 +193,20 @@ export function AutoTunePlugin({
   onClearSession,
   onAutoDetectKey,
   onOpenReaperModal,
+  graphAnalysis = null,
+  graphNotes = [],
+  onAnalyzeGraphMode,
+  onChangeGraphNotes,
+  onGraphUndo,
+  onGraphRedo,
+  canGraphUndo = false,
+  canGraphRedo = false,
+  onRenderWithGraphEdits,
+  isRenderingFile = false,
+  activeMidiTargetNote = null,
 }: AutoTunePluginProps) {
   const [pluginMode, setPluginMode] = useState<'auto' | 'graph'>('auto');
+  const [graphSubTab, setGraphSubTab] = useState<'live' | 'editor'>('editor');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('modern-pop');
   const [hold, setHold] = useState(false);
@@ -720,24 +759,73 @@ export function AutoTunePlugin({
           </div>
         </div>
       ) : (
-        <PitchCanvas
-          embedded
-          isDark={isDark}
-          isRunning={isRunning}
-          sourceMode={sourceMode}
-          loadedFileName={loadedFileName}
-          tuner={tuner}
-          abMode={abMode}
-          telemetry={telemetry}
-          pitchHistory={pitchHistory}
-          capturedNotes={capturedNotes}
-          onStartStop={onStartStop}
-          onChangeSourceMode={onChangeSourceMode}
-          onUploadFile={onUploadFile}
-          onToggleBypass={onToggleBypass}
-          onToggleAbMode={onToggleAbMode}
-          onClearSession={onClearSession}
-        />
+        <div className="flex flex-col">
+          <div className="px-4 py-1.5 bg-[#262B29] border-t border-[#323936] flex items-center justify-between text-[11px]">
+            <div className="flex items-center p-0.5 rounded bg-[#141716] border border-[#2E3432]">
+              <button
+                type="button"
+                onClick={() => setGraphSubTab('editor')}
+                className={`px-2.5 py-0.5 rounded cursor-pointer transition-colors ${
+                  graphSubTab === 'editor'
+                    ? 'bg-[#84A89B] text-[#151817] font-semibold'
+                    : 'text-[#959E99] hover:text-[#E4E7E5]'
+                }`}
+              >
+                Редактор нот (Вітербі)
+              </button>
+              <button
+                type="button"
+                onClick={() => setGraphSubTab('live')}
+                className={`px-2.5 py-0.5 rounded cursor-pointer transition-colors ${
+                  graphSubTab === 'live'
+                    ? 'bg-[#84A89B] text-[#151817] font-semibold'
+                    : 'text-[#959E99] hover:text-[#E4E7E5]'
+                }`}
+              >
+                Живий графік
+              </button>
+            </div>
+            <span className="text-[#8E9691] hidden sm:inline">
+              Перетягуйте ноти вгору/вниз · Shift = вільні центи · Ctrl+Z = скасувати
+            </span>
+          </div>
+
+          {graphSubTab === 'editor' && onAnalyzeGraphMode && onChangeGraphNotes ? (
+            <GraphModeEditor
+              analysis={graphAnalysis}
+              notes={graphNotes}
+              customNoteMask={tuner.customNoteMask}
+              hasLoadedFile={!!loadedFileName}
+              onAnalyze={onAnalyzeGraphMode}
+              onChangeNotes={onChangeGraphNotes}
+              onUndo={onGraphUndo ?? (() => {})}
+              onRedo={onGraphRedo ?? (() => {})}
+              canUndo={canGraphUndo}
+              canRedo={canGraphRedo}
+              onRenderWithEdits={onRenderWithGraphEdits ?? (() => {})}
+              isRendering={isRenderingFile}
+            />
+          ) : (
+            <PitchCanvas
+              embedded
+              isDark={isDark}
+              isRunning={isRunning}
+              sourceMode={sourceMode}
+              loadedFileName={loadedFileName}
+              tuner={tuner}
+              abMode={abMode}
+              telemetry={telemetry}
+              pitchHistory={pitchHistory}
+              capturedNotes={capturedNotes}
+              onStartStop={onStartStop}
+              onChangeSourceMode={onChangeSourceMode}
+              onUploadFile={onUploadFile}
+              onToggleBypass={onToggleBypass}
+              onToggleAbMode={onToggleAbMode}
+              onClearSession={onClearSession}
+            />
+          )}
+        </div>
       )}
 
       {/* Expandable Advanced Tray */}
@@ -842,6 +930,157 @@ export function AutoTunePlugin({
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
+          </div>
+
+          {/* Elite Engine Row: Quality Mode, Sibilant Guard, MIDI Target Pitch */}
+          <div className="w-full pt-3 mt-1 border-t border-[#C9C4BA] dark:border-[#2C3330] flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-[#565C59] dark:text-[#98A19C]">Якість:</span>
+                <div className="flex items-center p-0.5 rounded bg-[#D7D3C9] dark:bg-[#141716] border border-[#BEB9AE] dark:border-[#2E3432]">
+                  {([
+                    { id: 'low_latency', label: 'Low-Latency (12 мс)' },
+                    { id: 'high_quality', label: 'HQ Lookahead (28 мс)' },
+                  ] as Array<{ id: QualityMode; label: string }>).map((q) => (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => update({ qualityMode: q.id })}
+                      className={`px-2 py-0.5 text-[11px] rounded cursor-pointer transition-colors ${
+                        (tuner.qualityMode ?? 'low_latency') === q.id
+                          ? 'bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] font-semibold'
+                          : 'text-[#545A57] dark:text-[#98A19C] hover:text-[#242826] dark:hover:text-[#E4E7E5]'
+                      }`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-[#565C59] dark:text-[#98A19C] whitespace-nowrap">
+                  Захист шиплячих
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={tuner.sibilantGuard ?? 85}
+                  onChange={(e) => update({ sibilantGuard: Number(e.target.value) })}
+                  className="w-20 studio-slider"
+                />
+                <span className="font-mono tabular-nums text-[11px] text-[#2B302D] dark:text-[#DCE0DE] w-9">
+                  {tuner.sibilantGuard ?? 85}%
+                </span>
+              </div>
+
+              <label className="flex items-center gap-1.5 text-[11px] text-[#2B302D] dark:text-[#DCE0DE] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={!!tuner.midiTargetEnabled}
+                  onChange={(e) => update({ midiTargetEnabled: e.target.checked })}
+                  className="accent-[#4E6E64]"
+                />
+                MIDI Target Pitch
+                {activeMidiTargetNote ? (
+                  <span className="font-mono text-[#4E6E64] dark:text-[#84A89B] font-semibold">
+                    ({midiToNoteName(activeMidiTargetNote)})
+                  </span>
+                ) : null}
+              </label>
+            </div>
+          </div>
+
+          {/* 4-Voice Diatonic Harmony Engine */}
+          <div className="w-full pt-3 border-t border-[#C9C4BA] dark:border-[#2C3330] flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-[11px] font-semibold text-[#2B302D] dark:text-[#DCE0DE] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={!!tuner.harmonyEnabled}
+                  onChange={(e) => update({ harmonyEnabled: e.target.checked })}
+                  className="accent-[#4E6E64]"
+                />
+                Гармонайзер (діатонічні бек-вокали, до 4 голосів)
+              </label>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-[#565C59] dark:text-[#98A19C]">Мікс гармоній</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={tuner.harmonyMix ?? 35}
+                  onChange={(e) => update({ harmonyMix: Number(e.target.value) })}
+                  className="w-24 studio-slider"
+                />
+                <span className="font-mono tabular-nums text-[11px] text-[#2B302D] dark:text-[#DCE0DE] w-9">
+                  {tuner.harmonyMix ?? 35}%
+                </span>
+              </div>
+            </div>
+
+            {tuner.harmonyEnabled && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                {(tuner.harmonyVoices ?? []).map((voice: HarmonyVoiceSettings, idx: number) => {
+                  const updateVoice = (patch: Partial<HarmonyVoiceSettings>) => {
+                    const list = [...(tuner.harmonyVoices ?? [])];
+                    list[idx] = { ...list[idx], ...patch };
+                    update({ harmonyVoices: list });
+                  };
+                  return (
+                    <div
+                      key={voice.id}
+                      className={`p-2 rounded border text-[11px] flex flex-col gap-1.5 ${
+                        voice.enabled
+                          ? 'bg-[#F2F0EB] dark:bg-[#242A28] border-[#4E6E64] dark:border-[#6A8C80]'
+                          : 'bg-[#DDD9D0]/60 dark:bg-[#161918] border-[#BEB9AE] dark:border-[#2C3230] opacity-70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="flex items-center gap-1.5 cursor-pointer font-medium">
+                          <input
+                            type="checkbox"
+                            checked={voice.enabled}
+                            onChange={(e) => updateVoice({ enabled: e.target.checked })}
+                            className="accent-[#4E6E64]"
+                          />
+                          Голос {idx + 1}
+                        </label>
+                        <select
+                          value={voice.degree}
+                          onChange={(e) =>
+                            updateVoice({ degree: Number(e.target.value) as HarmonyIntervalDegree })
+                          }
+                          className="bg-transparent border border-[#B8B3A7] dark:border-[#3A413E] rounded px-1 py-0.5 text-[10px] font-mono"
+                        >
+                          {HARMONY_INTERVAL_OPTIONS.map((opt) => (
+                            <option key={opt.deg} value={opt.deg} className="bg-[#1F2422] text-[#E4E7E5]">
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[#565C59] dark:text-[#98A19C]">
+                        <span>{voice.gainDb > 0 ? `+${voice.gainDb}` : voice.gainDb}dB</span>
+                        <input
+                          type="range"
+                          min={-18}
+                          max={3}
+                          step={1}
+                          value={voice.gainDb}
+                          onChange={(e) => updateVoice({ gainDb: Number(e.target.value) })}
+                          className="w-20 studio-slider"
+                        />
+                        <span>{voice.pan < 0 ? `L${Math.abs(Math.round(voice.pan * 100))}` : voice.pan > 0 ? `R${Math.round(voice.pan * 100)}` : 'C'}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}

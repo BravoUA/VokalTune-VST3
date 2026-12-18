@@ -1,4 +1,4 @@
-import type { VocalInputType } from '../types/studio';
+import type { EditableVocalNote, GraphContourFrame, QualityMode, VocalInputType } from '../types/studio';
 
 export const TWO_PI = Math.PI * 2;
 
@@ -239,13 +239,20 @@ export interface PitchEstimateResult {
   rmsDb: number;
 }
 
-interface PitchCandidate {
+export interface PitchCandidate {
   tauInt: number;
   tauRefined: number;
   midi: number;
   cmndf: number;
   nsdf: number;
   score: number;
+}
+
+export interface FrameCandidatesResult {
+  rms: number;
+  rmsDb: number;
+  unvoicedAllowed: boolean;
+  candidates: PitchCandidate[];
 }
 
 /**
@@ -598,6 +605,178 @@ export class StreamingPYinDetector {
     return { voiced: true, freqHz, periodSamples, confidence, rmsDb };
   }
 
+  /**
+   * Stateless candidate extraction used by the two-pass Global Viterbi tracker
+   * in offline / Graph Mode analysis.
+   */
+  public extractCandidates(
+    rawSamples: Float32Array,
+    minHz: number,
+    maxHz: number,
+    preFilteredSamples?: Float32Array
+  ): FrameCandidatesResult {
+    const n = this.winSize;
+    const w = this.halfWin;
+    if (rawSamples.length < n) {
+      return { rms: 0, rmsDb: -96, unvoicedAllowed: true, candidates: [] };
+    }
+
+    let rawSum = 0;
+    let rawSumSq = 0;
+    for (let i = 0; i < n; i++) {
+      const s = rawSamples[i];
+      rawSum += s;
+      rawSumSq += s * s;
+    }
+    const rawMean = rawSum / n;
+    const rawEnergy = Math.max(0, rawSumSq - rawSum * rawMean);
+    const rawRms = Math.sqrt(rawEnergy / n);
+    const rmsDb = rawRms > 1e-6 ? 20 * Math.log10(rawRms) : -96;
+    if (rawRms < 0.001) {
+      return { rms: rawRms, rmsDb, unvoicedAllowed: true, candidates: [] };
+    }
+
+    const bp = this.bpScratch;
+    let bpEnergy = 0;
+    let firstHalfEnergy = 0;
+    if (preFilteredSamples && preFilteredSamples.length >= n) {
+      for (let i = 0; i < n; i++) {
+        const v = preFilteredSamples[i];
+        bp[i] = v;
+        bpEnergy += v * v;
+        if (i < w) firstHalfEnergy += v * v;
+      }
+    } else {
+      this.oneshotFilter.configure(minHz, maxHz);
+      this.oneshotFilter.reset();
+      const warmLen = Math.min(256, n - 1);
+      for (let i = warmLen; i >= 1; i--) {
+        this.oneshotFilter.processSample(rawSamples[i] - rawMean);
+      }
+      for (let i = 0; i < n; i++) {
+        const v = this.oneshotFilter.processSample(rawSamples[i] - rawMean);
+        bp[i] = v;
+        bpEnergy += v * v;
+        if (i < w) firstHalfEnergy += v * v;
+      }
+      if (bpEnergy >= rawEnergy * 0.65) {
+        for (let i = 0; i < n; i++) bp[i] = rawSamples[i] - rawMean;
+      }
+    }
+    const secondHalfEnergy = bpEnergy - firstHalfEnergy;
+    if (
+      bpEnergy < rawEnergy * 0.12 ||
+      firstHalfEnergy < bpEnergy * 0.08 ||
+      secondHalfEnergy < bpEnergy * 0.08
+    ) {
+      return { rms: rawRms, rmsDb, unvoicedAllowed: true, candidates: [] };
+    }
+
+    const tauMin = Math.max(4, Math.floor(this.sampleRate / Math.max(40, maxHz)));
+    const tauMax = Math.min(w - 2, Math.ceil(this.sampleRate / Math.max(30, minHz)));
+    if (tauMin >= tauMax) {
+      return { rms: rawRms, rmsDb, unvoicedAllowed: true, candidates: [] };
+    }
+
+    const aRe = this.aRe;
+    const aIm = this.aIm;
+    const bRe = this.bRe;
+    const bIm = this.bIm;
+    const prefSq = this.prefSq;
+    prefSq[0] = 0;
+    for (let i = 0; i < w; i++) {
+      const v = bp[i];
+      aRe[i] = v; aIm[i] = 0; bRe[i] = v; bIm[i] = 0;
+      prefSq[i + 1] = prefSq[i] + v * v;
+    }
+    for (let i = w; i < n; i++) {
+      const v = bp[i];
+      aRe[i] = 0; aIm[i] = 0; bRe[i] = v; bIm[i] = 0;
+      prefSq[i + 1] = prefSq[i] + v * v;
+    }
+
+    this.fft.transform(aRe, aIm, false);
+    this.fft.transform(bRe, bIm, false);
+    for (let k = 0; k < n; k++) {
+      const ar = aRe[k]; const ai = aIm[k];
+      const br = bRe[k]; const bi = bIm[k];
+      aRe[k] = ar * br + ai * bi;
+      aIm[k] = ar * bi - ai * br;
+    }
+    this.fft.transform(aRe, aIm, true);
+
+    const diff = this.diff;
+    const cmndf = this.cmndf;
+    const nsdf = this.nsdf;
+    const e0 = prefSq[w];
+    diff[0] = 0; cmndf[0] = 1; nsdf[0] = 1;
+    let runningSum = 0;
+    for (let tau = 1; tau <= tauMax + 1; tau++) {
+      const eTau = prefSq[tau + w] - prefSq[tau];
+      const energyPair = e0 + eTau;
+      const d = Math.max(0, energyPair - 2 * aRe[tau]);
+      diff[tau] = d;
+      runningSum += d;
+      cmndf[tau] = runningSum > 1e-18 ? (d * tau) / runningSum : 1;
+      nsdf[tau] = energyPair > 1e-18 ? 1 - d / energyPair : 0;
+    }
+
+    const candidates: PitchCandidate[] = [];
+    for (let tau = tauMin; tau <= tauMax; tau++) {
+      const c = cmndf[tau];
+      if (c >= 0.45 || nsdf[tau] <= 0.42) continue;
+      if (c <= cmndf[tau - 1] && c <= cmndf[tau + 1]) {
+        let tBest = tau;
+        if (tau > 1 && diff[tau - 1] < diff[tBest]) tBest = tau - 1;
+        if (tau < tauMax && diff[tau + 1] < diff[tBest]) tBest = tau + 1;
+        let tauRef = tBest;
+        if (tBest > 1 && tBest <= tauMax) {
+          const s0 = diff[tBest - 1];
+          const s1 = diff[tBest];
+          const s2 = diff[tBest + 1];
+          const denom = 2 * (s0 - 2 * s1 + s2);
+          if (Math.abs(denom) > 1e-18) {
+            tauRef = tBest + clamp((s0 - s2) / denom, -0.5, 0.5);
+          }
+        }
+        const freq = this.sampleRate / tauRef;
+        if (freq < minHz * 0.96 || freq > maxHz * 1.04) continue;
+        const midi = 69 + 12 * Math.log2(freq / 440);
+        const emit = (1 - c) * 2.2 + nsdf[tau] * 0.6 - 0.08 * Math.log2(tauRef / tauMin);
+        if (candidates.length < 10) {
+          candidates.push({ tauInt: tau, tauRefined: tauRef, midi, cmndf: c, nsdf: nsdf[tau], score: emit });
+        } else {
+          let worstIdx = 0;
+          for (let j = 1; j < candidates.length; j++) {
+            if (candidates[j].score < candidates[worstIdx].score) worstIdx = j;
+          }
+          if (emit > candidates[worstIdx].score) {
+            candidates[worstIdx] = { tauInt: tau, tauRefined: tauRef, midi, cmndf: c, nsdf: nsdf[tau], score: emit };
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      for (const div of [2, 3]) {
+        const subCenter = Math.round(cand.tauRefined / div);
+        if (subCenter >= tauMin && subCenter <= tauMax) {
+          let minSub = cmndf[subCenter];
+          if (subCenter - 1 >= tauMin) minSub = Math.min(minSub, cmndf[subCenter - 1]);
+          if (subCenter + 1 <= tauMax) minSub = Math.min(minSub, cmndf[subCenter + 1]);
+          if (minSub < 0.14 && minSub <= cand.cmndf + 0.035) {
+            cand.score -= 0.48;
+            break;
+          }
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return { rms: rawRms, rmsDb, unvoicedAllowed: true, candidates };
+  }
+
   private recordUnvoiced(): void {
     this.unvoicedFrames++;
     if (this.unvoicedFrames > 6) {
@@ -845,10 +1024,11 @@ export class PitchCorrectionTracker {
 export class PitchSyncShifter {
   public readonly sampleRate: number;
   public readonly bufSize: number;
-  public readonly latencySamples: number;
+  public latencySamples: number;
   private readonly mask: number;
   private readonly minDelay = 8;
   private readonly maxDelay: number;
+  private qualityMode: QualityMode = 'low_latency';
   private readonly ringL: Float32Array;
   private readonly ringR: Float32Array;
   private readonly ringM: Float32Array;
@@ -864,17 +1044,28 @@ export class PitchSyncShifter {
   public outL = 0;
   public outR = 0;
 
-  constructor(sampleRate: number) {
+  constructor(sampleRate: number, qualityMode: QualityMode = 'low_latency') {
     this.sampleRate = Math.max(8000, sampleRate);
+    this.qualityMode = qualityMode;
     this.bufSize = this.sampleRate >= 88200 ? 16384 : 8192;
     this.mask = this.bufSize - 1;
-    this.latencySamples = Math.round(this.sampleRate * 0.012);
-    this.maxDelay = Math.min(this.bufSize - 64, Math.round(this.sampleRate * 0.06));
+    this.latencySamples = Math.round(this.sampleRate * (qualityMode === 'high_quality' ? 0.028 : 0.012));
+    this.maxDelay = Math.min(this.bufSize - 64, Math.round(this.sampleRate * (qualityMode === 'high_quality' ? 0.075 : 0.06)));
     this.ringL = new Float32Array(this.bufSize);
     this.ringR = new Float32Array(this.bufSize);
     this.ringM = new Float32Array(this.bufSize);
     this.activeDelay = this.latencySamples;
     this.idleDelay = this.latencySamples;
+  }
+
+  public setQualityMode(mode: QualityMode): void {
+    if (this.qualityMode === mode) return;
+    this.qualityMode = mode;
+    this.latencySamples = Math.round(this.sampleRate * (mode === 'high_quality' ? 0.028 : 0.012));
+  }
+
+  public getQualityMode(): QualityMode {
+    return this.qualityMode;
   }
 
   public reset(): void {
@@ -909,27 +1100,31 @@ export class PitchSyncShifter {
 
   private refineDelayWsola(refDelay: number, candDelay: number, period: number, voiced: boolean): number {
     if (!voiced || period < 20) return candDelay;
-    const searchR = Math.min(12, Math.floor(period * 0.15));
+    const isHQ = this.qualityMode === 'high_quality';
+    const searchR = isHQ
+      ? Math.min(48, Math.floor(period * 0.4))
+      : Math.min(12, Math.floor(period * 0.15));
     if (searchR < 1) return candDelay;
 
     const ringM = this.ringM;
     const m = this.mask;
     const wp = this.writePos;
-    const probeStep = Math.max(1, Math.floor(period / 32));
+    const probeCount = isHQ ? 24 : 16;
+    const probeStep = Math.max(1, Math.floor(period / (isHQ ? 24 : 32)));
     const refBase = wp - Math.round(refDelay);
     const candBase = wp - Math.round(candDelay);
     const lowBound = this.minDelay + 4;
     const highBound = this.maxDelay - 4;
 
     let bestOffset = 0;
-    let bestCorr = -2;
+    let bestScore = -2;
     for (let d = -searchR; d <= searchR; d++) {
       const testDelay = candDelay + d;
       if (testDelay < lowBound || testDelay > highBound) continue;
       let num = 0;
       let ea = 0;
       let eb = 0;
-      for (let k = 0; k < 16; k++) {
+      for (let k = 0; k < probeCount; k++) {
         const lag = k * probeStep;
         const a = ringM[(refBase - lag) & m];
         const b = ringM[(candBase - d - lag) & m];
@@ -938,8 +1133,16 @@ export class PitchSyncShifter {
         eb += b * b;
       }
       const corr = num / (Math.sqrt(ea * eb) + 1e-12);
-      if (corr > bestCorr) {
-        bestCorr = corr;
+      // GCI-guided peak polarity bias in HQ mode aligns glottal closure epochs
+      let score = corr;
+      if (isHQ) {
+        const refPeak = Math.abs(ringM[refBase & m]);
+        const candPeak = Math.abs(ringM[(candBase - d) & m]);
+        const samePolarity = ringM[refBase & m] * ringM[(candBase - d) & m] >= 0 ? 1 : -1;
+        score += 0.04 * samePolarity * Math.min(1, refPeak * candPeak * 4);
+      }
+      if (score > bestScore) {
+        bestScore = score;
         bestOffset = d;
       }
     }
@@ -1092,4 +1295,647 @@ export function detectPitchYIN(
     confidence: est.confidence,
     rmsDb: est.rmsDb,
   };
+}
+
+/**
+ * Unconditionally stable Real-Time Cepstral Spectral Envelope Formant Filter.
+ * Separates vocal-tract spectral envelope (F1..F5) from harmonic fine structure via
+ * cepstral liftering, warps/restores the envelope cleanly using a 65-tap minimum-phase FIR,
+ * and evaluates to exact mathematical unity [1, 0, 0, ...] when unshifted.
+ */
+export class CepstralFormantFilter {
+  public readonly sampleRate: number;
+  public readonly fftSize: number;
+  public readonly firLen = 65;
+  private readonly fft: Radix2FFT;
+  private readonly win: Float64Array;
+  private readonly re: Float64Array;
+  private readonly im: Float64Array;
+  private readonly envLog: Float64Array;
+  private readonly gainLog: Float64Array;
+  private readonly hCurr: Float64Array;
+  private readonly hPrev: Float64Array;
+  private readonly hTarget: Float64Array;
+  private readonly histL: Float32Array;
+  private readonly histR: Float32Array;
+  private histPos = 0;
+  private morphPos = 128;
+  private readonly morphLen = 128;
+  private isIdentity = true;
+
+  public outL = 0;
+  public outR = 0;
+
+  constructor(sampleRate: number, fftSize = 1024) {
+    this.sampleRate = Math.max(8000, sampleRate);
+    let n = 512;
+    while (n < fftSize) n <<= 1;
+    this.fftSize = n;
+    this.fft = new Radix2FFT(n);
+    this.win = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      this.win[i] = 0.5 - 0.5 * Math.cos((TWO_PI * i) / (n - 1));
+    }
+    this.re = new Float64Array(n);
+    this.im = new Float64Array(n);
+    this.envLog = new Float64Array(n);
+    this.gainLog = new Float64Array(n);
+    this.hCurr = new Float64Array(this.firLen);
+    this.hPrev = new Float64Array(this.firLen);
+    this.hTarget = new Float64Array(this.firLen);
+    this.hCurr[0] = 1;
+    this.hPrev[0] = 1;
+    this.hTarget[0] = 1;
+    this.histL = new Float32Array(this.firLen);
+    this.histR = new Float32Array(this.firLen);
+  }
+
+  public reset(): void {
+    this.histL.fill(0);
+    this.histR.fill(0);
+    this.histPos = 0;
+    this.hCurr.fill(0);
+    this.hPrev.fill(0);
+    this.hTarget.fill(0);
+    this.hCurr[0] = 1;
+    this.hPrev[0] = 1;
+    this.hTarget[0] = 1;
+    this.morphPos = this.morphLen;
+    this.isIdentity = true;
+    this.outL = 0;
+    this.outR = 0;
+  }
+
+  private setIdentity(): void {
+    this.hPrev.set(this.hCurr);
+    this.hTarget.fill(0);
+    this.hTarget[0] = 1;
+    this.morphPos = 0;
+    this.isIdentity = true;
+  }
+
+  /**
+   * Updates minimum-phase FIR filter coefficients to preserve/shift vocal formants.
+   * frame: latest analysis window (raw mono vocal BEFORE shifting)
+   */
+  public updateEnvelope(
+    frame: Float32Array,
+    f0Hz: number,
+    pitchRatio: number,
+    formantPreserve: boolean,
+    formantShiftSemis: number,
+    voiced: boolean
+  ): void {
+    const shiftSemis = Math.abs(Math.log2(Math.max(0.25, pitchRatio))) * 12;
+    const effectivePreserve = formantPreserve && voiced && shiftSemis >= 0.12;
+    const effectiveShift = Math.abs(formantShiftSemis) >= 0.08;
+
+    if (!effectivePreserve && !effectiveShift) {
+      if (!this.isIdentity) this.setIdentity();
+      return;
+    }
+
+    const n = this.fftSize;
+    const re = this.re;
+    const im = this.im;
+    const frameLen = frame.length;
+    const start = Math.max(0, frameLen - n);
+    let energy = 0;
+    for (let i = 0; i < n; i++) {
+      const s = start + i < frameLen ? frame[start + i] : 0;
+      const w = s * this.win[i];
+      re[i] = w;
+      im[i] = 0;
+      energy += w * w;
+    }
+    if (energy < 1e-6) {
+      if (!this.isIdentity) this.setIdentity();
+      return;
+    }
+
+    // 1. Log magnitude spectrum
+    this.fft.transform(re, im, false);
+    const eps = 1e-7 * (energy / n + 1);
+    for (let k = 0; k < n; k++) {
+      const magSq = re[k] * re[k] + im[k] * im[k];
+      re[k] = 0.5 * Math.log(magSq + eps);
+      im[k] = 0;
+    }
+
+    // 2. Real cepstrum
+    this.fft.transform(re, im, true);
+
+    // 3. Smooth quefrency lifter covering vocal formants F1..F5 while removing pitch harmonics
+    const safeF0 = voiced && f0Hz > 60 ? clamp(f0Hz, 65, 900) : 160;
+    const quefCutoff = Math.round(clamp(this.sampleRate / (safeF0 * 1.15), 14, n * 0.2));
+    const taper = Math.max(4, Math.round(quefCutoff * 0.25));
+    for (let q = 0; q < n; q++) {
+      const dist = q <= n / 2 ? q : n - q;
+      if (dist > quefCutoff) {
+        re[q] = 0;
+      } else if (dist > quefCutoff - taper) {
+        const t = (dist - (quefCutoff - taper)) / taper;
+        re[q] *= 0.5 + 0.5 * Math.cos(Math.PI * t);
+      }
+      im[q] = 0;
+    }
+
+    // 4. Smooth log spectral envelope E[k]
+    this.fft.transform(re, im, false);
+    const envLog = this.envLog;
+    for (let k = 0; k < n; k++) envLog[k] = re[k];
+
+    // 5. Log-gain ratio G(f) = E(f / fShift) - E(f / curRatio)
+    const curRatio = effectivePreserve ? clamp(pitchRatio, 0.5, 2.0) : 1.0;
+    const fShift = Math.pow(2, clamp(formantShiftSemis, -12, 12) / 12);
+    const halfN = n >> 1;
+    const binHz = this.sampleRate / n;
+    const gainLog = this.gainLog;
+    const maxGainNp = 1.95; // ~17 dB clamp
+
+    const sampleEnv = (binFloat: number): number => {
+      const b = clamp(binFloat, 0, halfN - 1);
+      const i0 = Math.floor(b);
+      const frac = b - i0;
+      return envLog[i0] * (1 - frac) + envLog[Math.min(halfN, i0 + 1)] * frac;
+    };
+
+    for (let k = 0; k <= halfN; k++) {
+      const freq = k * binHz;
+      let g = sampleEnv(k / fShift) - sampleEnv(k / curRatio);
+      // Roll off outside core vocal formant band (90 Hz .. 7200 Hz)
+      if (freq < 140) g *= clamp((freq - 60) / 80, 0, 1);
+      if (freq > 5200) g *= clamp((8200 - freq) / 3000, 0, 1);
+      g = clamp(g, -maxGainNp, maxGainNp);
+      gainLog[k] = g;
+      if (k > 0 && k < halfN) gainLog[n - k] = g;
+    }
+
+    // 6. Minimum-phase impulse response from log-gain spectrum
+    for (let k = 0; k < n; k++) {
+      re[k] = gainLog[k];
+      im[k] = 0;
+    }
+    this.fft.transform(re, im, true); // real cepstrum of filter
+    for (let q = 1; q < halfN; q++) {
+      re[q] *= 2;
+      im[q] = 0;
+    }
+    im[0] = 0;
+    im[halfN] = 0;
+    for (let q = halfN + 1; q < n; q++) {
+      re[q] = 0;
+      im[q] = 0;
+    }
+    this.fft.transform(re, im, false);
+    for (let k = 0; k < n; k++) {
+      const mag = Math.exp(clamp(re[k], -maxGainNp, maxGainNp));
+      const ph = im[k];
+      re[k] = mag * Math.cos(ph);
+      im[k] = mag * Math.sin(ph);
+    }
+    this.fft.transform(re, im, true);
+
+    this.hPrev.set(this.hCurr);
+    const L = this.firLen;
+    for (let i = 0; i < L; i++) {
+      let tap = re[i];
+      if (i >= L - 16) {
+        const t = (i - (L - 16)) / 15;
+        tap *= 0.5 + 0.5 * Math.cos(Math.PI * t);
+      }
+      this.hTarget[i] = tap;
+    }
+    this.morphPos = 0;
+    this.isIdentity = false;
+  }
+
+  public processSample(inL: number, inR: number): void {
+    const p = this.histPos;
+    const L = this.firLen;
+    this.histL[p] = inL;
+    this.histR[p] = inR;
+
+    if (this.isIdentity && this.morphPos >= this.morphLen) {
+      this.outL = inL;
+      this.outR = inR;
+      this.histPos = p + 1 >= L ? 0 : p + 1;
+      return;
+    }
+
+    if (this.morphPos < this.morphLen) {
+      const alpha = this.morphPos / this.morphLen;
+      const invA = 1 - alpha;
+      for (let i = 0; i < L; i++) {
+        this.hCurr[i] = this.hPrev[i] * invA + this.hTarget[i] * alpha;
+      }
+      this.morphPos++;
+    } else if (this.morphPos === this.morphLen) {
+      this.hCurr.set(this.hTarget);
+      this.morphPos++;
+    }
+
+    let accL = 0;
+    let accR = 0;
+    let idx = p;
+    const hc = this.hCurr;
+    const hl = this.histL;
+    const hr = this.histR;
+    for (let i = 0; i < L; i++) {
+      const c = hc[i];
+      accL += hl[idx] * c;
+      accR += hr[idx] * c;
+      idx--;
+      if (idx < 0) idx = L - 1;
+    }
+
+    this.outL = accL;
+    this.outR = accR;
+    this.histPos = p + 1 >= L ? 0 : p + 1;
+  }
+}
+
+/**
+ * Real-time Sibilant, Breath & Unvoiced Consonant Separator.
+ * Tracks high-frequency energy ratio (>2.8 kHz) via a single 2nd-order Butterworth HPF
+ * and smoothly routes unvoiced bursts ('s', 'sh', 'f', 't', 'k', breath) to the
+ * latency-matched unshifted dry signal so consonants stay crystal clear.
+ */
+export class SibilanceDetector {
+  private readonly sampleRate: number;
+  private b0 = 1;
+  private b1 = 0;
+  private b2 = 0;
+  private a1 = 0;
+  private a2 = 0;
+  private z1 = 0;
+  private z2 = 0;
+  private hfEnv = 0;
+  private totEnv = 0;
+  private bypassGain = 0;
+  private readonly envAlpha: number;
+  private readonly attackAlpha: number;
+  private readonly releaseAlpha: number;
+
+  constructor(sampleRate: number) {
+    this.sampleRate = Math.max(8000, sampleRate);
+    const fc = clamp(2800, 1200, this.sampleRate * 0.35);
+    const w0 = (TWO_PI * fc) / this.sampleRate;
+    const cosW0 = Math.cos(w0);
+    const alpha = Math.sin(w0) * Math.SQRT1_2;
+    const invA0 = 1 / (1 + alpha);
+    this.b0 = ((1 + cosW0) * 0.5) * invA0;
+    this.b1 = -(1 + cosW0) * invA0;
+    this.b2 = ((1 + cosW0) * 0.5) * invA0;
+    this.a1 = (-2 * cosW0) * invA0;
+    this.a2 = (1 - alpha) * invA0;
+
+    this.envAlpha = 1 - Math.exp(-1 / (this.sampleRate * 0.004));
+    this.attackAlpha = 1 - Math.exp(-1 / (this.sampleRate * 0.0025));
+    this.releaseAlpha = 1 - Math.exp(-1 / (this.sampleRate * 0.015));
+  }
+
+  public reset(): void {
+    this.z1 = 0;
+    this.z2 = 0;
+    this.hfEnv = 0;
+    this.totEnv = 0;
+    this.bypassGain = 0;
+  }
+
+  public processSample(mono: number, voiced: boolean, guardStrength: number): number {
+    const hp = this.b0 * mono + this.z1;
+    this.z1 = this.b1 * mono - this.a1 * hp + this.z2;
+    this.z2 = this.b2 * mono - this.a2 * hp;
+
+    this.hfEnv += (hp * hp - this.hfEnv) * this.envAlpha;
+    this.totEnv += (mono * mono - this.totEnv) * this.envAlpha;
+
+    const hfRatio = this.totEnv > 1e-8 ? this.hfEnv / this.totEnv : 0;
+    const sibilantHit = clamp((hfRatio - 0.28) / 0.22, 0, 1);
+    const unvoicedHit = !voiced && this.totEnv > 1e-6 ? 0.85 : 0;
+    const rawTarget = Math.max(sibilantHit, unvoicedHit) * clamp(guardStrength, 0, 1);
+
+    const coeff = rawTarget > this.bypassGain ? this.attackAlpha : this.releaseAlpha;
+    this.bypassGain += (rawTarget - this.bypassGain) * coeff;
+    return this.bypassGain;
+  }
+
+  public getCurrentBypass(): number {
+    return this.bypassGain;
+  }
+}
+
+/**
+ * Two-Pass Global Viterbi (Forward-Backward DP) solver over per-frame pYIN candidates.
+ * Finds the globally optimal F0 contour across an entire vocal clip, eliminating
+ * octave errors, sub-harmonic slips, and hesitant transitions on melismas.
+ */
+export function solveGlobalViterbi(
+  frames: FrameCandidatesResult[],
+  gateDb: number,
+  referenceHz = 440
+): GraphContourFrame[] & { hopSec?: number } {
+  const T = frames.length;
+  if (T === 0) return [];
+
+  const maxStates = 11; // state 0 = UNVOICED, states 1..10 = candidates[0..9]
+  const dp = new Float64Array(T * maxStates);
+  const back = new Int8Array(T * maxStates);
+  dp.fill(-1e12);
+  back.fill(0);
+
+  const stateFreqMidi = (t: number, s: number): number => {
+    const rawMidi = frames[t].candidates[s - 1].midi;
+    if (referenceHz === 440) return rawMidi;
+    return rawMidi + 12 * Math.log2(440 / referenceHz);
+  };
+
+  // Initialization
+  {
+    const f0 = frames[0];
+    const aboveGate = f0.rmsDb >= gateDb;
+    dp[0] = aboveGate ? 0.65 : 2.5;
+    if (aboveGate) {
+      const kCount = Math.min(10, f0.candidates.length);
+      for (let k = 0; k < kCount; k++) {
+        dp[1 + k] = f0.candidates[k].score;
+      }
+    }
+  }
+
+  const pStayUnvoiced = -0.05;
+  const pSwitchUV = -0.85;
+  const pSwitchVU = -0.75;
+
+  for (let t = 1; t < T; t++) {
+    const cur = frames[t];
+    const prev = frames[t - 1];
+    const aboveGate = cur.rmsDb >= gateDb;
+    const prevK = Math.min(10, prev.candidates.length);
+    const curK = aboveGate ? Math.min(10, cur.candidates.length) : 0;
+    const baseCur = t * maxStates;
+    const basePrev = (t - 1) * maxStates;
+
+    // Best transition into UNVOICED (state 0)
+    let bestU = dp[basePrev] + pStayUnvoiced;
+    let bestUBack = 0;
+    for (let pk = 0; pk < prevK; pk++) {
+      const score = dp[basePrev + 1 + pk] + pSwitchVU;
+      if (score > bestU) {
+        bestU = score;
+        bestUBack = 1 + pk;
+      }
+    }
+    const unvoicedEmit = aboveGate ? 0.68 : 2.6;
+    dp[baseCur] = bestU + unvoicedEmit;
+    back[baseCur] = bestUBack;
+
+    // Best transition into each voiced candidate
+    for (let ck = 0; ck < curK; ck++) {
+      const cMidi = cur.candidates[ck].midi;
+      let bestV = dp[basePrev] + pSwitchUV;
+      let bestVBack = 0;
+      for (let pk = 0; pk < prevK; pk++) {
+        const pMidi = prev.candidates[pk].midi;
+        const delta = Math.abs(cMidi - pMidi);
+        let trans = -0.095 * Math.min(delta, 24);
+        if (Math.abs(delta - 12) < 1.1 || Math.abs(delta - 24) < 1.4) {
+          trans -= 0.72;
+        }
+        const score = dp[basePrev + 1 + pk] + trans;
+        if (score > bestV) {
+          bestV = score;
+          bestVBack = 1 + pk;
+        }
+      }
+      dp[baseCur + 1 + ck] = bestV + cur.candidates[ck].score;
+      back[baseCur + 1 + ck] = bestVBack;
+    }
+  }
+
+  // Backtrack globally optimal path
+  const path = new Int8Array(T);
+  let bestLast = 0;
+  let bestLastScore = dp[(T - 1) * maxStates];
+  for (let s = 1; s < maxStates; s++) {
+    const val = dp[(T - 1) * maxStates + s];
+    if (val > bestLastScore) {
+      bestLastScore = val;
+      bestLast = s;
+    }
+  }
+  path[T - 1] = bestLast;
+  for (let t = T - 2; t >= 0; t--) {
+    path[t] = back[(t + 1) * maxStates + path[t + 1]];
+  }
+
+  // Convert to contour with light 3-frame median smoothing on voiced runs
+  const out: GraphContourFrame[] = new Array(T);
+  for (let t = 0; t < T; t++) {
+    const s = path[t];
+    const f = frames[t];
+    if (s > 0 && s - 1 < f.candidates.length) {
+      const cand = f.candidates[s - 1];
+      out[t] = {
+        timeSec: t, // caller multiplies by hopSec
+        rawMidi: stateFreqMidi(t, s),
+        voiced: true,
+        confidence: clamp(1 - cand.cmndf * 0.85, 0, 1),
+        rmsDb: f.rmsDb,
+      };
+    } else {
+      out[t] = {
+        timeSec: t,
+        rawMidi: null,
+        voiced: false,
+        confidence: 0,
+        rmsDb: f.rmsDb,
+      };
+    }
+  }
+
+  // 3-frame median filter on continuous voiced stretches
+  const smoothed = out.map((pt) => pt.rawMidi);
+  for (let t = 1; t < T - 1; t++) {
+    const a = out[t - 1].rawMidi;
+    const b = out[t].rawMidi;
+    const c = out[t + 1].rawMidi;
+    if (a !== null && b !== null && c !== null) {
+      if (Math.abs(a - c) < 1.8 && Math.abs(b - a) > 1.2 && Math.abs(b - c) > 1.2) {
+        smoothed[t] = (a + c) * 0.5;
+      } else {
+        const arr = [a, b, c].sort((x, y) => x - y);
+        smoothed[t] = arr[1];
+      }
+    }
+  }
+  for (let t = 0; t < T; t++) out[t].rawMidi = smoothed[t];
+  return out;
+}
+
+/**
+ * Segments a globally decoded Viterbi F0 contour into editable vocal note blobs.
+ * Detects pitch transitions (>0.65 st), unvoiced gaps, and amplitude onset re-articulations.
+ */
+export function segmentNotesFromViterbi(
+  contour: GraphContourFrame[],
+  hopSec: number,
+  minDurationSec = 0.055
+): EditableVocalNote[] {
+  const notes: EditableVocalNote[] = [];
+  const n = contour.length;
+  if (n === 0) return notes;
+
+  let inSeg = false;
+  let segStart = 0;
+  let segMidiSum = 0;
+  let segCount = 0;
+  let segPeakRms = 0;
+  let segMinMidi = 999;
+  let segMaxMidi = -999;
+  let unvoicedGap = 0;
+  let leapStreak = 0;
+  let prevRms = 0;
+
+  const commit = (endIdx: number) => {
+    if (!inSeg || segCount === 0) {
+      inSeg = false;
+      return;
+    }
+    const startSec = segStart * hopSec;
+    const endSec = Math.max(startSec + hopSec, (endIdx + 1) * hopSec);
+    if (endSec - startSec >= minDurationSec) {
+      const avg = segMidiSum / segCount;
+      const vibCents = Math.min(200, Math.max(0, (segMaxMidi - segMinMidi) * 50));
+      notes.push({
+        id: `gn-${notes.length + 1}-${Math.round(startSec * 1000)}`,
+        startSec,
+        endSec,
+        averageMidi: avg,
+        nearestMidi: Math.round(avg),
+        peakRms: segPeakRms,
+        vibratoDepthCents: vibCents,
+        pitchOffsetSemis: 0,
+        targetMidiOverride: null,
+        vibratoScale: 100,
+        gainDb: 0,
+        transitionMs: 28,
+        formantOffsetSemis: 0,
+      });
+    }
+    inSeg = false;
+    segCount = 0;
+    segMidiSum = 0;
+    segPeakRms = 0;
+    segMinMidi = 999;
+    segMaxMidi = -999;
+    leapStreak = 0;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const f = contour[i];
+    const rmsLin = Math.pow(10, f.rmsDb / 20);
+    const onsetDip = inSeg && segCount >= 4 && prevRms < segPeakRms * 0.35 && rmsLin > prevRms * 2.1 && f.voiced;
+
+    if (!f.voiced || f.rawMidi === null) {
+      if (inSeg) {
+        unvoicedGap++;
+        if (unvoicedGap > 2) commit(i - unvoicedGap);
+      }
+      prevRms = rmsLin;
+      continue;
+    }
+
+    unvoicedGap = 0;
+    if (!inSeg) {
+      inSeg = true;
+      segStart = i;
+      segMidiSum = f.rawMidi;
+      segCount = 1;
+      segPeakRms = rmsLin;
+      segMinMidi = f.rawMidi;
+      segMaxMidi = f.rawMidi;
+      leapStreak = 0;
+    } else {
+      const avg = segMidiSum / segCount;
+      const diff = Math.abs(f.rawMidi - avg);
+      if (onsetDip || diff > 1.15) {
+        commit(i - 1);
+        inSeg = true;
+        segStart = i;
+        segMidiSum = f.rawMidi;
+        segCount = 1;
+        segPeakRms = rmsLin;
+        segMinMidi = f.rawMidi;
+        segMaxMidi = f.rawMidi;
+      } else if (diff > 0.65) {
+        leapStreak++;
+        if (leapStreak >= 2) {
+          commit(i - leapStreak);
+          inSeg = true;
+          segStart = Math.max(0, i - leapStreak + 1);
+          segMidiSum = f.rawMidi;
+          segCount = 1;
+          segPeakRms = rmsLin;
+          segMinMidi = f.rawMidi;
+          segMaxMidi = f.rawMidi;
+        }
+      } else {
+        leapStreak = 0;
+        segMidiSum += f.rawMidi;
+        segCount++;
+        segPeakRms = Math.max(segPeakRms, rmsLin);
+        segMinMidi = Math.min(segMinMidi, f.rawMidi);
+        segMaxMidi = Math.max(segMaxMidi, f.rawMidi);
+      }
+    }
+    prevRms = rmsLin;
+  }
+
+  commit(n - 1);
+  return notes;
+}
+
+/**
+ * Computes a diatonically snapped harmony note given a lead MIDI note, active 12-bit scale mask,
+ * and scale-degree offset (e.g., +2 = upper 3rd, -2 = lower 3rd, +4 = upper 5th, +7 = octave up).
+ */
+export function computeDiatonicHarmonyMidi(
+  leadMidi: number,
+  bitmask: number,
+  degreeOffset: number
+): number {
+  const mask = bitmask & 0x0fff;
+  if (degreeOffset === 0) return leadMidi;
+  if (Math.abs(degreeOffset) === 7 && (mask === 0 || mask === 0x0fff)) {
+    return leadMidi + (degreeOffset > 0 ? 12 : -12);
+  }
+  const effectiveMask = mask === 0 || mask === 0x0fff ? 0x0ab5 : mask; // fallback major intervals if chromatic
+  if (mask === 0x0fff) {
+    // Chromatic scale: map degrees cleanly to standard musical intervals
+    if (degreeOffset === 2) return leadMidi + 4;
+    if (degreeOffset === -2) return leadMidi - 3;
+    if (degreeOffset === 4) return leadMidi + 7;
+    if (degreeOffset === -4) return leadMidi - 5;
+    if (degreeOffset === 7) return leadMidi + 12;
+    if (degreeOffset === -7) return leadMidi - 12;
+  }
+  // If octave jump requested, preserve exact octave
+  if (degreeOffset === 7) return leadMidi + 12;
+  if (degreeOffset === -7) return leadMidi - 12;
+
+  const dir = degreeOffset > 0 ? 1 : -1;
+  let stepsRemaining = Math.abs(degreeOffset);
+  let cur = Math.round(leadMidi);
+  let guard = 0;
+  while (stepsRemaining > 0 && guard < 36) {
+    cur += dir;
+    guard++;
+    const pc = ((cur % 12) + 12) % 12;
+    if ((effectiveMask & (1 << pc)) !== 0) {
+      stepsRemaining--;
+    }
+  }
+  return cur;
 }

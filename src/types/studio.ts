@@ -19,6 +19,54 @@ export type VocalInputType = 'alto_tenor' | 'soprano' | 'low_male';
 
 export type AbCompareMode = 'after' | 'before';
 
+export type QualityMode = 'low_latency' | 'high_quality';
+
+export type HarmonyIntervalDegree = -7 | -4 | -2 | 2 | 4 | 7;
+
+export interface HarmonyVoiceSettings {
+  id: string;
+  enabled: boolean;
+  degree: HarmonyIntervalDegree; // diatonic scale degrees: -7=oct down, -4=-5th, -2=-3rd, +2=+3rd, +4=+5th, +7=oct up
+  gainDb: number; // -24..+6
+  pan: number; // -1..+1
+  delayMs: number; // 0..35 ms
+  detuneCents: number; // -15..+15
+  formantShiftSemitones: number; // -6..+6
+}
+
+export interface EditableVocalNote {
+  id: string;
+  startSec: number;
+  endSec: number;
+  averageMidi: number;
+  nearestMidi: number;
+  peakRms: number;
+  vibratoDepthCents: number;
+  // User edits (non-destructive)
+  pitchOffsetSemis: number; // -12..+12 (manual pitch shift relative to snapped or original)
+  targetMidiOverride: number | null; // explicit MIDI target when dragged in Graph Mode
+  vibratoScale: number; // 0..200% (100 = natural)
+  gainDb: number; // -18..+12 dB
+  transitionMs: number; // 5..250 ms
+  formantOffsetSemis: number; // -6..+6
+}
+
+export interface GraphContourFrame {
+  timeSec: number;
+  rawMidi: number | null;
+  voiced: boolean;
+  confidence: number;
+  rmsDb: number;
+}
+
+export interface GraphAnalysisData {
+  durationSec: number;
+  sampleRate: number;
+  hopSec: number;
+  frames: GraphContourFrame[];
+  notes: EditableVocalNote[];
+}
+
 export interface TunerSettings {
   bypass: boolean;
   inputType: VocalInputType;
@@ -39,6 +87,13 @@ export interface TunerSettings {
   vibratoOnsetMs: number; // 0..600 ms
   transposeSemitones?: number; // -12..+12
   referencePitchHz?: number; // 415..465 Hz (default 440)
+  // Elite studio extensions
+  qualityMode?: QualityMode; // 'low_latency' | 'high_quality'
+  sibilantGuard?: number; // 0..100 % unvoiced/breath bypass protection
+  midiTargetEnabled?: boolean; // lock target pitch to incoming MIDI keyboard note
+  harmonyEnabled?: boolean;
+  harmonyMix?: number; // 0..100 %
+  harmonyVoices?: HarmonyVoiceSettings[];
 }
 
 export interface MasteringChainSettings {

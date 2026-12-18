@@ -76,7 +76,15 @@ double VokalTuneAudioProcessor::getTailLengthSeconds() const {
 void VokalTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                                            juce::MidiBuffer& midiMessages) noexcept {
     juce::ScopedNoDenormals noDenormals;
-    juce::ignoreUnused(midiMessages);
+
+    for (const auto metadata : midiMessages) {
+        const auto msg = metadata.getMessage();
+        if (msg.isNoteOn()) {
+            realtimeEngine_.setMidiTargetNote(msg.getNoteNumber());
+        } else if (msg.isNoteOff() || msg.isAllNotesOff() || msg.isAllSoundOff()) {
+            realtimeEngine_.setMidiTargetNote(-1);
+        }
+    }
 
     const int totalIn = getTotalNumInputChannels();
     const int totalOut = getTotalNumOutputChannels();

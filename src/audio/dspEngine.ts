@@ -1,6 +1,8 @@
 import type {
   AbCompareMode,
   CapturedMidiNote,
+  EditableVocalNote,
+  GraphAnalysisData,
   InputSourceMode,
   LiveTelemetry,
   MasteringChainSettings,
@@ -17,12 +19,18 @@ import {
 } from './musicTheory';
 import {
   BiquadBandPass,
+  CepstralFormantFilter,
+  computeDiatonicHarmonyMidi,
   detectPitchYIN,
   getVocalRangeBounds,
   maskArrayToBitmask,
   PitchCorrectionTracker,
   PitchSyncShifter,
+  segmentNotesFromViterbi,
+  SibilanceDetector,
+  solveGlobalViterbi,
   StreamingPYinDetector,
+  type FrameCandidatesResult,
 } from './pitchCore';
 import {
   encodeAudioBufferToWavBlob,
@@ -392,6 +400,8 @@ export class VokalTuneDspEngine {
         retuneSpeedMs: t.retuneSpeedMs,
         humanizePercent: t.humanizePercent,
         flexTunePercent: t.flexTunePercent,
+        formantPreserve: t.formantPreserve,
+        formantShiftSemitones: t.formantShiftSemitones ?? 0,
         inputGateDb: t.inputGateDb,
         dryWetMix: t.dryWetMix,
         vibratoControlPercent: t.vibratoControlPercent ?? 0,
@@ -399,7 +409,20 @@ export class VokalTuneDspEngine {
         vibratoOnsetMs: t.vibratoOnsetMs ?? 180,
         transposeSemitones: t.transposeSemitones ?? 0,
         referencePitchHz: t.referencePitchHz ?? 440,
+        qualityMode: t.qualityMode ?? 'low_latency',
+        sibilantGuard: t.sibilantGuard ?? 85,
+        midiTargetEnabled: !!t.midiTargetEnabled,
+        harmonyEnabled: !!t.harmonyEnabled,
+        harmonyMix: t.harmonyMix ?? 35,
+        harmonyVoices: t.harmonyVoices ?? [],
       },
+    });
+  }
+
+  public setMidiTargetNote(midiNote: number | null): void {
+    this.workletNode?.port.postMessage({
+      type: 'midiNote',
+      note: midiNote,
     });
   }
 
@@ -493,16 +516,14 @@ export class VokalTuneDspEngine {
     };
   }
 
-  private updateFormantFilters(pitchRatio: number) {
+  private updateFormantFilters(_pitchRatio: number) {
+    // True spectral envelope formant preservation is now handled inside the
+    // AudioWorklet (CepstralFormantFilter). Keep legacy Biquad nodes at exact unity.
     if (!this.ctx || !this.formant1 || !this.formant2 || !this.formant3) return;
     const now = this.ctx.currentTime;
-    const fp = this.computeFormantParams(pitchRatio, this.tunerSettings);
-    this.formant1.frequency.setTargetAtTime(520 * fp.totalRatio, now, 0.025);
-    this.formant2.frequency.setTargetAtTime(1480 * fp.totalRatio, now, 0.025);
-    this.formant3.frequency.setTargetAtTime(2550 * fp.totalRatio, now, 0.025);
-    this.formant1.gain.setTargetAtTime(fp.g1, now, 0.025);
-    this.formant2.gain.setTargetAtTime(fp.g2, now, 0.025);
-    this.formant3.gain.setTargetAtTime(fp.g3, now, 0.025);
+    this.formant1.gain.setTargetAtTime(0, now, 0.02);
+    this.formant2.gain.setTargetAtTime(0, now, 0.02);
+    this.formant3.gain.setTargetAtTime(0, now, 0.02);
   }
 
   public async start(mode: InputSourceMode): Promise<void> {
@@ -1149,10 +1170,84 @@ export class VokalTuneDspEngine {
     };
   }
 
+  /**
+   * Runs Two-Pass Global Viterbi (Forward-Backward DP) pitch extraction and
+   * note segmentation for the interactive Graph Mode editor.
+   */
+  public analyzeLoadedFileForGraphMode(
+    overrideBuffer?: AudioBuffer,
+    startOffsetSec = 0
+  ): GraphAnalysisData | null {
+    const sourceBuffer = overrideBuffer ?? this.loadedFileBuffer;
+    if (!sourceBuffer) return null;
+
+    const sampleRate = sourceBuffer.sampleRate;
+    const startSample =
+      startOffsetSec > 0.02
+        ? Math.floor(Math.min(startOffsetSec, Math.max(0, sourceBuffer.duration - 0.1)) * sampleRate)
+        : 0;
+    const maxSamples = Math.min(sourceBuffer.length - startSample, Math.floor(sampleRate * 180)); // up to 3 min for instant UI
+    if (maxSamples < 2048) return null;
+
+    const ch0 = sourceBuffer.getChannelData(0).subarray(startSample, startSample + maxSamples);
+    const ch1 =
+      sourceBuffer.numberOfChannels > 1
+        ? sourceBuffer.getChannelData(1).subarray(startSample, startSample + maxSamples)
+        : null;
+    const mono = new Float32Array(maxSamples);
+    if (ch1) {
+      for (let i = 0; i < maxSamples; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+    } else {
+      mono.set(ch0);
+    }
+
+    const [minFreq, maxFreq] = getVocalRangeBounds(this.tunerSettings.inputType);
+    const refHz = this.tunerSettings.referencePitchHz ?? 440;
+    const winSize = sampleRate >= 88200 ? 4096 : 2048;
+    const hopSize = sampleRate >= 88200 ? 1024 : 512;
+    const hopSec = hopSize / sampleRate;
+
+    const bp = new Float32Array(maxSamples);
+    const bandPass = new BiquadBandPass(sampleRate);
+    bandPass.configure(minFreq, maxFreq);
+    const warm = Math.min(512, maxSamples - 1);
+    for (let i = warm; i >= 1; i--) bandPass.processSample(mono[i]);
+    for (let i = 0; i < maxSamples; i++) bp[i] = bandPass.processSample(mono[i]);
+
+    const detector = new StreamingPYinDetector(sampleRate, winSize);
+    const rawWin = new Float32Array(winSize);
+    const bpWin = new Float32Array(winSize);
+    const frameCands: FrameCandidatesResult[] = [];
+
+    for (let pos = 0; pos < maxSamples; pos += hopSize) {
+      const len = Math.min(winSize, maxSamples - pos);
+      rawWin.fill(0);
+      bpWin.fill(0);
+      rawWin.set(mono.subarray(pos, pos + len), 0);
+      bpWin.set(bp.subarray(pos, pos + len), 0);
+      frameCands.push(detector.extractCandidates(rawWin, minFreq, maxFreq, bpWin));
+    }
+
+    const decoded = solveGlobalViterbi(frameCands, this.tunerSettings.inputGateDb, refHz);
+    for (let i = 0; i < decoded.length; i++) {
+      decoded[i].timeSec = i * hopSec;
+    }
+    const notes = segmentNotesFromViterbi(decoded, hopSec);
+
+    return {
+      durationSec: maxSamples / sampleRate,
+      sampleRate,
+      hopSec,
+      frames: decoded,
+      notes,
+    };
+  }
+
   public async renderLoadedFileOffline(
     onProgress?: (percent: number) => void,
     overrideBuffer?: AudioBuffer,
-    startOffsetSec = 0
+    startOffsetSec = 0,
+    graphEdits?: EditableVocalNote[]
   ): Promise<{
     wavBlob: Blob;
     renderedBuffer: AudioBuffer;
@@ -1178,7 +1273,6 @@ export class VokalTuneDspEngine {
     const ch1In =
       numChannels > 1 ? sourceBuffer.getChannelData(1).subarray(startSample) : null;
 
-    // Mono mix for YIN pitch detection
     const monoIn = new Float32Array(totalSamples);
     if (ch1In) {
       for (let i = 0; i < totalSamples; i++) {
@@ -1191,30 +1285,48 @@ export class VokalTuneDspEngine {
     const tuner = this.tunerSettings;
     const mastering = this.masteringSettings;
     const [minFreq, maxFreq] = getVocalRangeBounds(tuner.inputType);
-
+    const isHQ = tuner.qualityMode === 'high_quality' || (graphEdits && graphEdits.length > 0);
     const winSize = sampleRate >= 88200 ? 4096 : 2048;
     const hopSize = sampleRate >= 88200 ? 512 : 256;
     const dtSec = hopSize / sampleRate;
+    const refHz = tuner.referencePitchHz ?? 440;
+    const bitmask = maskArrayToBitmask(tuner.customNoteMask);
 
-    // Continuous band-pass pre-filter across the mono analysis signal (zero per-hop transients)
+    // Continuous band-pass pre-filter (zero per-hop transients)
     const bpMono = new Float32Array(totalSamples);
     const bandPass = new BiquadBandPass(sampleRate);
     bandPass.configure(minFreq, maxFreq);
     const warmLen = Math.min(512, totalSamples - 1);
-    for (let i = warmLen; i >= 1; i--) {
-      bandPass.processSample(monoIn[i]);
-    }
-    for (let i = 0; i < totalSamples; i++) {
-      bpMono[i] = bandPass.processSample(monoIn[i]);
-    }
+    for (let i = warmLen; i >= 1; i--) bandPass.processSample(monoIn[i]);
+    for (let i = 0; i < totalSamples; i++) bpMono[i] = bandPass.processSample(monoIn[i]);
 
     const detector = new StreamingPYinDetector(sampleRate, winSize);
     const tracker = new PitchCorrectionTracker(sampleRate);
-    const shifter = new PitchSyncShifter(sampleRate);
+    const shifter = new PitchSyncShifter(sampleRate, isHQ ? 'high_quality' : 'low_latency');
+    const formantFilter = new CepstralFormantFilter(sampleRate, sampleRate >= 88200 ? 2048 : 1024);
+    const sibilance = new SibilanceDetector(sampleRate);
     const latency = shifter.latencySamples;
+    const guardAmt = tuner.bypass ? 0 : Math.max(0, Math.min(1, (tuner.sibilantGuard ?? 85) * 0.01));
+
+    // Optional 4-voice diatonic Harmony Engine offline
+    const harmonyVoices = (tuner.harmonyVoices ?? []).slice(0, 4);
+    const useHarmony =
+      !!tuner.harmonyEnabled &&
+      !tuner.bypass &&
+      (tuner.harmonyMix ?? 0) > 0.5 &&
+      harmonyVoices.some((v) => v.enabled);
+    const harmMix = Math.max(0, Math.min(1, (tuner.harmonyMix ?? 35) * 0.01));
+    const harmShifters = useHarmony
+      ? harmonyVoices.map(() => new PitchSyncShifter(sampleRate, isHQ ? 'high_quality' : 'low_latency'))
+      : [];
+    const harmRingsL = useHarmony ? harmonyVoices.map(() => new Float32Array(4096)) : [];
+    const harmRingsR = useHarmony ? harmonyVoices.map(() => new Float32Array(4096)) : [];
+    let harmWp = 0;
+    const harmSmoothedRatios = harmonyVoices.map(() => 1.0);
+
     const trackerSettings = {
-      referencePitchHz: tuner.referencePitchHz ?? 440,
-      noteBitmask: maskArrayToBitmask(tuner.customNoteMask),
+      referencePitchHz: refHz,
+      noteBitmask: bitmask,
       retuneSpeedMs: tuner.retuneSpeedMs,
       humanizePercent: tuner.humanizePercent,
       flexTunePercent: tuner.flexTunePercent,
@@ -1226,11 +1338,46 @@ export class VokalTuneDspEngine {
 
     const rawWin = new Float32Array(winSize);
     const bpWin = new Float32Array(winSize);
+
+    // Pass 1 (Two-Pass Global Viterbi) when HQ mode or Graph Mode edits are active
+    let viterbiContour: ReturnType<typeof solveGlobalViterbi> | null = null;
+    if (isHQ) {
+      const frameCands: FrameCandidatesResult[] = [];
+      let hIdx = 0;
+      for (let pos = 0; pos < totalSamples; pos += hopSize) {
+        const copyLen = Math.min(winSize, totalSamples - pos);
+        rawWin.fill(0); bpWin.fill(0);
+        rawWin.set(monoIn.subarray(pos, pos + copyLen), 0);
+        bpWin.set(bpMono.subarray(pos, pos + copyLen), 0);
+        frameCands.push(detector.extractCandidates(rawWin, minFreq, maxFreq, bpWin));
+        hIdx++;
+        if (hIdx % 320 === 0) {
+          onProgress?.(Math.min(34, Math.round((pos / totalSamples) * 34)));
+          await new Promise((r) => window.setTimeout(r, 0));
+        }
+      }
+      viterbiContour = solveGlobalViterbi(frameCands, tuner.inputGateDb, refHz);
+    }
+
+    const sortedEdits = graphEdits ? [...graphEdits].sort((a, b) => a.startSec - b.startSec) : [];
+    let editCursor = 0;
+    const findEditAt = (timeSec: number): EditableVocalNote | null => {
+      if (sortedEdits.length === 0) return null;
+      while (editCursor > 0 && sortedEdits[editCursor].startSec > timeSec) editCursor--;
+      while (editCursor < sortedEdits.length - 1 && sortedEdits[editCursor].endSec < timeSec) {
+        editCursor++;
+      }
+      const cand = sortedEdits[editCursor];
+      if (cand && timeSec >= cand.startSec && timeSec <= cand.endSec) return cand;
+      return null;
+    };
+
     const shifted0 = new Float32Array(totalSamples);
     const shifted1 = numChannels > 1 ? new Float32Array(totalSamples) : null;
 
     let smoothedRatio = 1.0;
     let smoothedGate = 1.0;
+    let smoothedNoteGain = 1.0;
     const ratioCoeff = 1 - Math.exp(-1 / (sampleRate * 0.0015));
     const gateAttack = 1 - Math.exp(-1 / (sampleRate * 0.004));
     const gateRelease = 1 - Math.exp(-1 / (sampleRate * 0.025));
@@ -1256,28 +1403,63 @@ export class VokalTuneDspEngine {
           startSec: activeNote.startSec,
           durationSec,
           velocity: activeNote.peakVel,
-          avgCentCorrection:
-            activeNote.count > 0 ? activeNote.centSum / activeNote.count : 0,
+          avgCentCorrection: activeNote.count > 0 ? activeNote.centSum / activeNote.count : 0,
         });
       }
       activeNote = null;
     };
 
-    const formantSchedule: Array<{ time: number; ratio: number }> = [];
     const wetMix = tuner.bypass ? 0 : tuner.dryWetMix / 100;
     let hopIndex = 0;
 
     for (let pos = 0; pos < totalSamples; pos += hopSize) {
       const copyLen = Math.min(winSize, totalSamples - pos);
-      rawWin.fill(0);
-      bpWin.fill(0);
+      rawWin.fill(0); bpWin.fill(0);
       rawWin.set(monoIn.subarray(pos, pos + copyLen), 0);
       bpWin.set(bpMono.subarray(pos, pos + copyLen), 0);
 
-      const est = detector.estimate(rawWin, minFreq, maxFreq, true, bpWin);
       const elapsedSec = pos / sampleRate;
+      let est;
+      if (viterbiContour && hopIndex < viterbiContour.length) {
+        const vf = viterbiContour[hopIndex];
+        const freqHz = vf.voiced && vf.rawMidi !== null ? refHz * Math.pow(2, (vf.rawMidi - 69) / 12) : 0;
+        est = {
+          voiced: vf.voiced && freqHz > 20,
+          freqHz,
+          periodSamples: freqHz > 20 ? sampleRate / freqHz : 0,
+          confidence: vf.confidence,
+          rmsDb: vf.rmsDb,
+        };
+      } else {
+        est = detector.estimate(rawWin, minFreq, maxFreq, true, bpWin);
+      }
+
       const gateOpen = est.rmsDb >= tuner.inputGateDb;
       const step = tracker.step(gateOpen, est, dtSec, trackerSettings);
+
+      // Apply Graph Mode per-note manual edits smoothly & sample-accurately
+      const activeEdit = findEditAt(elapsedSec);
+      let targetRatio = step.pitchRatio;
+      let extraFormantSemis = tuner.formantShiftSemitones ?? 0;
+      let targetNoteGain = 1.0;
+
+      if (activeEdit && step.voiced && !tuner.bypass) {
+        const baseTargetMidi =
+          activeEdit.targetMidiOverride !== null
+            ? activeEdit.targetMidiOverride
+            : activeEdit.averageMidi + activeEdit.pitchOffsetSemis;
+        const vibScale = Math.max(0, Math.min(2, activeEdit.vibratoScale * 0.01));
+        const devFromAvg = step.detectedMidiFloat - activeEdit.averageMidi;
+        const sculptedMidi = activeEdit.averageMidi + devFromAvg * vibScale;
+        const manualShift =
+          activeEdit.targetMidiOverride !== null || Math.abs(activeEdit.pitchOffsetSemis) > 0.01
+            ? baseTargetMidi - sculptedMidi + (tuner.transposeSemitones ?? 0)
+            : step.appliedSemitones + (activeEdit.vibratoScale !== 100 ? sculptedMidi - step.detectedMidiFloat : 0);
+        const clampedManual = Math.max(-12, Math.min(12, manualShift));
+        targetRatio = Math.pow(2, clampedManual / 12);
+        extraFormantSemis += activeEdit.formantOffsetSemis;
+        targetNoteGain = Math.pow(10, Math.max(-18, Math.min(12, activeEdit.gainDb)) / 20);
+      }
 
       if (step.voiced) {
         const vel = Math.max(40, Math.min(127, Math.round(((est.rmsDb + 48) / 48) * 110 + 17)));
@@ -1301,37 +1483,115 @@ export class VokalTuneDspEngine {
         flushOfflineNote();
       }
 
-      const targetRatio = step.pitchRatio;
-      const targetGate = gateOpen ? 1.0 : 0.0;
-      if (hopIndex % 4 === 0 && tuner.formantPreserve && !tuner.bypass) {
-        formantSchedule.push({ time: elapsedSec, ratio: targetRatio });
+      if (!tuner.bypass) {
+        formantFilter.updateEnvelope(
+          rawWin,
+          step.detectedFreqHz,
+          targetRatio,
+          tuner.formantPreserve,
+          extraFormantSemis,
+          step.voiced
+        );
       }
 
+      const hTargetRatios = useHarmony
+        ? harmonyVoices.map((cfg) => {
+            if (!cfg.enabled || !step.voiced) return 1.0;
+            const leadRef = step.targetMidiNote + (tuner.transposeSemitones ?? 0);
+            const hMidi =
+              computeDiatonicHarmonyMidi(leadRef, bitmask, cfg.degree) + cfg.detuneCents * 0.01;
+            return Math.pow(2, Math.max(-12, Math.min(12, hMidi - step.detectedMidiFloat)) / 12);
+          })
+        : [];
+
+      const localRatioCoeff =
+        activeEdit && activeEdit.transitionMs > 4
+          ? 1 - Math.exp(-1 / (sampleRate * Math.max(0.004, activeEdit.transitionMs * 0.0005)))
+          : ratioCoeff;
+
+      const targetGate = gateOpen ? 1.0 : 0.0;
       const hopEnd = Math.min(totalSamples, pos + hopSize);
       for (let i = pos; i < hopEnd; i++) {
         const gCoeff = targetGate > smoothedGate ? gateAttack : gateRelease;
         smoothedGate += (targetGate - smoothedGate) * gCoeff;
-        smoothedRatio += (targetRatio - smoothedRatio) * ratioCoeff;
+        smoothedRatio += (targetRatio - smoothedRatio) * localRatioCoeff;
+        smoothedNoteGain += (targetNoteGain - smoothedNoteGain) * ratioCoeff;
 
         const in0 = ch0In[i] * smoothedGate;
         const in1 = ch1In ? ch1In[i] * smoothedGate : in0;
+        const monoSample = 0.5 * (ch0In[i] + (ch1In ? ch1In[i] : ch0In[i]));
         shifter.processSample(in0, in1, smoothedRatio, wetMix, step.periodSamples, step.voiced);
+
+        let leadL = shifter.outL;
+        let leadR = shifter.outR;
+        if (!tuner.bypass) {
+          formantFilter.processSample(leadL, leadR);
+          leadL = formantFilter.outL;
+          leadR = formantFilter.outR;
+        }
+
+        const sibBypass = sibilance.processSample(monoSample, step.voiced, guardAmt);
+        if (sibBypass > 0.002 && !tuner.bypass) {
+          // Latency-matched unshifted dry sample for crystal-clear sibilants/breaths
+          const dryIdx = Math.max(0, i - latency);
+          const dry0 = ch0In[dryIdx];
+          const dry1 = ch1In ? ch1In[dryIdx] : dry0;
+          leadL = leadL * (1 - sibBypass) + dry0 * sibBypass;
+          leadR = leadR * (1 - sibBypass) + dry1 * sibBypass;
+        }
+
+        leadL *= smoothedNoteGain;
+        leadR *= smoothedNoteGain;
+
+        if (useHarmony) {
+          let hSumL = 0;
+          let hSumR = 0;
+          let activeV = 0;
+          const vMask = 1 - sibBypass * 0.8;
+          for (let v = 0; v < harmonyVoices.length; v++) {
+            const cfg = harmonyVoices[v];
+            if (!cfg.enabled) continue;
+            activeV++;
+            harmSmoothedRatios[v] += (hTargetRatios[v] - harmSmoothedRatios[v]) * ratioCoeff;
+            const hs = harmShifters[v];
+            hs.processSample(in0, in1, harmSmoothedRatios[v], 1.0, step.periodSamples, step.voiced);
+            const rL = harmRingsL[v];
+            const rR = harmRingsR[v];
+            rL[harmWp] = hs.outL;
+            rR[harmWp] = hs.outR;
+            const dSamp = Math.round(Math.max(0, Math.min(4094, cfg.delayMs * 0.001 * sampleRate)));
+            const dIdx = (harmWp - dSamp) & 4095;
+            const vMono = 0.5 * (rL[dIdx] + rR[dIdx]);
+            const vg = Math.pow(10, Math.max(-24, Math.min(6, cfg.gainDb)) / 20) * vMask;
+            const panAngle = (Math.max(-1, Math.min(1, cfg.pan)) + 1) * 0.25 * Math.PI;
+            hSumL += vMono * vg * Math.cos(panAngle) * 1.414;
+            hSumR += vMono * vg * Math.sin(panAngle) * 1.414;
+          }
+          harmWp = (harmWp + 1) & 4095;
+          if (activeV > 0) {
+            const norm = 1 / Math.sqrt(activeV);
+            leadL += hSumL * norm * harmMix;
+            leadR += hSumR * norm * harmMix;
+          }
+        }
 
         const outIdx = i - latency;
         if (outIdx >= 0) {
-          shifted0[outIdx] = shifter.outL;
-          if (shifted1) shifted1[outIdx] = shifter.outR;
+          shifted0[outIdx] = leadL;
+          if (shifted1) shifted1[outIdx] = leadR;
         }
       }
 
       hopIndex++;
-      if (hopIndex % 240 === 0) {
-        onProgress?.(Math.min(82, Math.round((pos / totalSamples) * 82)));
+      if (hopIndex % 220 === 0) {
+        const base = isHQ ? 35 : 0;
+        const span = isHQ ? 47 : 82;
+        onProgress?.(Math.min(82, Math.round(base + (pos / totalSamples) * span)));
         await new Promise((r) => window.setTimeout(r, 0));
       }
     }
 
-    // Flush the remaining latency tail so the exported file stays sample-aligned with the original
+    // Flush the remaining latency tail so exported file stays sample-aligned with input
     for (let i = 0; i < latency; i++) {
       shifter.processSample(0, 0, smoothedRatio, wetMix, 0, false);
       const outIdx = totalSamples - latency + i;
@@ -1344,46 +1604,24 @@ export class VokalTuneDspEngine {
     flushOfflineNote();
     onProgress?.(86);
 
-    // OfflineAudioContext stage: Formant filters + 5-module Mastering Chain
+    // OfflineAudioContext stage: 5-module Mastering Chain (formants already applied via CepstralFormantFilter)
     const offlineCtx = new OfflineAudioContext(numChannels, totalSamples, sampleRate);
     const shiftedBuffer = offlineCtx.createBuffer(numChannels, totalSamples, sampleRate);
     shiftedBuffer.copyToChannel(shifted0, 0);
-    if (shifted1 && numChannels > 1) {
-      shiftedBuffer.copyToChannel(shifted1, 1);
-    }
+    if (shifted1 && numChannels > 1) shiftedBuffer.copyToChannel(shifted1, 1);
 
     const src = offlineCtx.createBufferSource();
     src.buffer = shiftedBuffer;
 
     const formant1 = offlineCtx.createBiquadFilter();
     formant1.type = 'peaking';
-    formant1.Q.value = 2.4;
-
+    formant1.gain.value = 0;
     const formant2 = offlineCtx.createBiquadFilter();
     formant2.type = 'peaking';
-    formant2.Q.value = 2.8;
-
+    formant2.gain.value = 0;
     const formant3 = offlineCtx.createBiquadFilter();
     formant3.type = 'peaking';
-    formant3.Q.value = 3.0;
-
-    const initFp = this.computeFormantParams(1.0, tuner);
-    formant1.frequency.setValueAtTime(520 * initFp.totalRatio, 0);
-    formant2.frequency.setValueAtTime(1480 * initFp.totalRatio, 0);
-    formant3.frequency.setValueAtTime(2550 * initFp.totalRatio, 0);
-    formant1.gain.setValueAtTime(initFp.g1, 0);
-    formant2.gain.setValueAtTime(initFp.g2, 0);
-    formant3.gain.setValueAtTime(initFp.g3, 0);
-
-    for (const item of formantSchedule) {
-      const fp = this.computeFormantParams(item.ratio, tuner);
-      formant1.frequency.setTargetAtTime(520 * fp.totalRatio, item.time, 0.025);
-      formant2.frequency.setTargetAtTime(1480 * fp.totalRatio, item.time, 0.025);
-      formant3.frequency.setTargetAtTime(2550 * fp.totalRatio, item.time, 0.025);
-      formant1.gain.setTargetAtTime(fp.g1, item.time, 0.025);
-      formant2.gain.setTargetAtTime(fp.g2, item.time, 0.025);
-      formant3.gain.setTargetAtTime(fp.g3, item.time, 0.025);
-    }
+    formant3.gain.value = 0;
 
     const deEsser = offlineCtx.createBiquadFilter();
     deEsser.type = 'peaking';

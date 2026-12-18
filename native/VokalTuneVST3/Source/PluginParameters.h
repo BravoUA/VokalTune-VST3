@@ -23,6 +23,10 @@ inline constexpr const char* kVibratoRate = "vibratoRate";
 inline constexpr const char* kVibratoOnset = "vibratoOnset";
 inline constexpr const char* kTranspose = "transpose";
 inline constexpr const char* kReferenceHz = "referenceHz";
+inline constexpr const char* kSibilantGuard = "sibilantGuard";
+inline constexpr const char* kMidiTarget = "midiTarget";
+inline constexpr const char* kHarmonyEnabled = "harmonyEnabled";
+inline constexpr const char* kHarmonyMix = "harmonyMix";
 
 inline juce::String noteParamId(int pitchClass) {
     return "note_" + juce::String(pitchClass & 15);
@@ -160,6 +164,24 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
         defaults::kOutputGainDb,
         juce::AudioParameterFloatAttributes().withLabel("dB")));
 
+    list.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{kSibilantGuard, 1}, "Sibilant Guard",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
+        85.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    list.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{kMidiTarget, 1}, "MIDI Target Pitch", false));
+
+    list.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{kHarmonyEnabled, 1}, "Harmony Engine", false));
+
+    list.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{kHarmonyMix, 1}, "Harmony Mix",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f),
+        35.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
     const uint16_t defaultMask = defaults::kNoteMask != 0
         ? defaults::kNoteMask
         : buildScaleMask(defaults::kRootNote, defaults::kScaleIndex);
@@ -199,6 +221,10 @@ inline TunerParamsSnapshot readSnapshot(const juce::AudioProcessorValueTreeState
     s.inputGateDb = load(kInputGate, -38.0f);
     s.dryWetMix = load(kDryWetMix, 100.0f);
     s.outputGainDb = load(kOutputGain, 0.0f);
+    s.sibilantGuardPercent = load(kSibilantGuard, 85.0f);
+    s.midiTargetEnabled = load(kMidiTarget, 0.0f) >= 0.5f;
+    s.harmonyEnabled = load(kHarmonyEnabled, 0.0f) >= 0.5f;
+    s.harmonyMixPercent = load(kHarmonyMix, 35.0f);
 
     uint16_t mask = 0;
     static constexpr const char* kNoteIds[12] = {

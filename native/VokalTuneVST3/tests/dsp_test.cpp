@@ -229,11 +229,163 @@ int main() {
     engine.processBlock(ptrs, 2, blockSize, params, &telemetry);
     for (float s : left) assert(std::isfinite(s));
 
+    // 12. CepstralFormantFilter: exact unity when unshifted + formant preservation on +5 st glottal vowel
+    CepstralFormantFilter cep;
+    cep.prepare(sr, 2);
+    auto makeVowel = [&](double f0, int len) {
+        std::vector<float> buf(static_cast<size_t>(len), 0.0f);
+        // Formant-shaped glottal pulse train (vowel /a/: F1=700, F2=1200, F3=2500 Hz)
+        const double fForm[3] = {700.0, 1200.0, 2500.0};
+        const double bw[3] = {90.0, 110.0, 160.0};
+        const double amp[3] = {1.0, 0.72, 0.35};
+        for (int i = 0; i < len; ++i) {
+            const double t = static_cast<double>(i) / sr;
+            double v = 0.0;
+            for (int h = 1; h * f0 < 6000.0; ++h) {
+                const double hf = h * f0;
+                double env = 0.0;
+                for (int fm = 0; fm < 3; ++fm) {
+                    const double df = (hf - fForm[fm]) / bw[fm];
+                    env += amp[fm] / (1.0 + df * df);
+                }
+                v += (env / std::sqrt(static_cast<double>(h))) * std::sin(kTwoPi * hf * t);
+            }
+            buf[static_cast<size_t>(i)] = static_cast<float>(v * 0.14);
+        }
+        return buf;
+    };
+    std::vector<float> vowel220 = makeVowel(220.0, 2048);
+    // Exact unity check
+    cep.updateEnvelope(vowel220.data(), 2048, 220.0f, 1.0f, true, 0.0f, true);
+    float maxCepUnityErr = 0.0f;
+    for (int i = 0; i < 512; ++i) {
+        float cL = vowel220[static_cast<size_t>(i)];
+        float cR = cL;
+        float* cp[2] = {&cL, &cR};
+        cep.processFrame(cp, 2, 0);
+        maxCepUnityErr = std::max(maxCepUnityErr, std::fabs(cL - vowel220[static_cast<size_t>(i)]));
+    }
+    assert(maxCepUnityErr < 1.0e-6f);
+
+    // Shifted +5 st vowel (ratio = 1.33484): verify CepstralFormantFilter stays finite and active
+    const float ratioPlus5 = std::pow(2.0f, 5.0f / 12.0f);
+    std::vector<float> vowelShifted = makeVowel(220.0 * ratioPlus5, 2048);
+    std::vector<float> vowelShiftedOrig = vowelShifted;
+    cep.reset();
+    cep.updateEnvelope(vowelShifted.data(), 2048, 220.0f * ratioPlus5, ratioPlus5, true, 0.0f, true);
+    double diffEnergy = 0.0;
+    for (int i = 0; i < 2048; ++i) {
+        float cL = vowelShifted[static_cast<size_t>(i)];
+        float cR = cL;
+        float* cp[2] = {&cL, &cR};
+        cep.processFrame(cp, 2, 0);
+        assert(std::isfinite(cL));
+        const double d = static_cast<double>(cL - vowelShiftedOrig[static_cast<size_t>(i)]);
+        diffEnergy += d * d;
+    }
+    assert(std::sqrt(diffEnergy / 2048.0) > 0.01);
+
+    // 13. SibilanceDetector on "sss-aaa-fff" phrase
+    SibilanceDetector sibDet;
+    sibDet.prepare(sr);
+    uint32_t sSeed = 0xCAFEBABEu;
+    auto nextWhite = [&]() {
+        sSeed = sSeed * 1664525u + 1013904223u;
+        return (static_cast<float>(sSeed >> 8) / 8388608.0f - 1.0f);
+    };
+    double hpPrev = 0.0;
+    float sibMaxStart = 0.0f, vowelAvg = 0.0f, sibMaxEnd = 0.0f;
+    int vowelCnt = 0;
+    for (int i = 0; i < 9000; ++i) {
+        float s = 0.0f;
+        bool isVoiced = false;
+        if (i < 3000 || i >= 6000) {
+            // High-frequency fricative noise (differenced white noise emphasizes 3.5-7+ kHz)
+            const float wn = nextWhite();
+            s = 0.35f * static_cast<float>(wn - 0.85 * hpPrev);
+            hpPrev = wn;
+        } else {
+            const double t = static_cast<double>(i - 3000) / sr;
+            s = static_cast<float>(0.45 * std::sin(kTwoPi * 220.0 * t));
+            isVoiced = true;
+        }
+        const float bypass = sibDet.processSample(s, isVoiced, 1.0f);
+        if (i >= 1000 && i < 2900) sibMaxStart = std::max(sibMaxStart, bypass);
+        if (i >= 4200 && i < 5800) { vowelAvg += bypass; ++vowelCnt; }
+        if (i >= 7000 && i < 8900) sibMaxEnd = std::max(sibMaxEnd, bypass);
+    }
+    vowelAvg /= static_cast<float>(std::max(1, vowelCnt));
+    assert(sibMaxStart > 0.5f && sibMaxEnd > 0.5f);
+    assert(vowelAvg < 0.15f);
+
+    // 14. Diatonic Harmony Engine (C major mask 0x0AB5)
+    const uint16_t cMajor = buildScaleMask(0, 1);
+    assert(cMajor == 0x0AB5u);
+    assert(computeDiatonicHarmonyMidi(60, cMajor, 2) == 64);  // C4 + 3rd = E4
+    assert(computeDiatonicHarmonyMidi(62, cMajor, 2) == 65);  // D4 + 3rd = F4
+    assert(computeDiatonicHarmonyMidi(64, cMajor, 2) == 67);  // E4 + 3rd = G4
+    assert(computeDiatonicHarmonyMidi(60, cMajor, -2) == 57); // C4 - 3rd = A3
+    assert(computeDiatonicHarmonyMidi(60, cMajor, 4) == 67);  // C4 + 5th = G4
+    assert(computeDiatonicHarmonyMidi(60, cMajor, 7) == 72);  // C4 + oct = C5
+
+    // Verify VocalTunerEngine runs cleanly with harmony + MIDI target override enabled
+    engine.reset();
+    params.bypass = false;
+    params.retuneSpeedMs = 0.0f;
+    params.harmonyEnabled = true;
+    params.harmonyMixPercent = 40.0f;
+    params.midiTargetEnabled = true;
+    params.formantPreserve = true;
+    params.sibilantGuardPercent = 85.0f;
+    engine.setMidiTargetNote(67); // G4
+    for (int b = 0; b < 32; ++b) {
+        for (int i = 0; i < blockSize; ++i) {
+            const float s = static_cast<float>(0.4 * std::sin(kTwoPi * 440.0 * static_cast<double>(b * blockSize + i) / sr));
+            left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = s;
+        }
+        float* hPtrs[2] = {left.data(), right.data()};
+        engine.processBlock(hPtrs, 2, blockSize, params, &telemetry);
+        for (int i = 0; i < blockSize; ++i) {
+            assert(std::isfinite(left[static_cast<size_t>(i)]));
+            assert(std::isfinite(right[static_cast<size_t>(i)]));
+        }
+    }
+    assert(telemetry.targetMidiNote.load() == 67);
+
+    // 15. Two-Pass Global Viterbi & Re-Articulation Segmentation on vibrato/re-articulation vocal phrase
+    const int nLen = static_cast<int>(sr * 0.30);
+    std::vector<float> phrase(static_cast<size_t>(nLen * 3), 0.0f);
+    for (int i = 0; i < nLen; ++i) {
+        const double t = static_cast<double>(i) / sr;
+        // Note 1: A4 (440 Hz) with vibrato (+/- 18 cents @ 5.5 Hz)
+        const double vib = std::pow(2.0, (0.18 * std::sin(kTwoPi * 5.5 * t)) / 12.0);
+        phrase[static_cast<size_t>(i)] = static_cast<float>(0.5 * std::sin(kTwoPi * 440.0 * vib * t));
+        // Note 2: Repeated A4 with deep amplitude re-articulation dip in middle
+        double ampDip = 1.0;
+        if (i < static_cast<int>(nLen * 0.14)) {
+            ampDip = 0.12 + 0.88 * (static_cast<double>(i) / (nLen * 0.14));
+        } else if (i > static_cast<int>(nLen * 0.86)) {
+            ampDip = 0.12 + 0.88 * (static_cast<double>(nLen - i) / (nLen * 0.14));
+        }
+        phrase[static_cast<size_t>(nLen + i)] = static_cast<float>(0.5 * ampDip * std::sin(kTwoPi * 440.0 * t));
+        // Note 3: C5 (523.25 Hz) with strong 2nd harmonic (octave-trap resistance)
+        phrase[static_cast<size_t>(2 * nLen + i)] = static_cast<float>(
+            0.22 * std::sin(kTwoPi * 523.251 * t) + 0.65 * std::sin(kTwoPi * 1046.502 * t));
+    }
+    const auto viterbiRes = analyzeMonoBufferOffline(
+        phrase.data(), static_cast<int64_t>(phrase.size()), sr, VocalRange::AltoTenor, -48.0f, 440.0f);
+    assert(viterbiRes.notes.size() >= 3);
+    assert(viterbiRes.notes.front().nearestMidi == 69);
+    assert(viterbiRes.notes.back().nearestMidi == 72);
+
     std::cout << "All VokalTune DSP tests passed (448=" << est448.freqHz
               << " Hz, low82=" << estLow.freqHz
               << " Hz, harm220=" << estHarm.freqHz
               << " Hz, shifted=" << shiftedEst.freqHz
               << " Hz, unityErr=" << maxUnityErr
-              << ", notes=" << analysis.notes.size() << ").\n";
+              << ", cepUnity=" << maxCepUnityErr
+              << ", sib=" << sibMaxStart << "/" << vowelAvg
+              << ", notes=" << analysis.notes.size()
+              << ", viterbiNotes=" << viterbiRes.notes.size() << ").\n";
     return 0;
 }

@@ -181,6 +181,7 @@ slider11:${inputIdx}<0,2,1{Alto / Tenor,Soprano,Baritone / Bass}>Vocal Range
 slider12:${refHz}<415,465,0.5>Reference Pitch A4 (Hz)
 slider13:${tuner.outputGainDb.toFixed(1)}<-12,12,0.5>Output Gain (dB)
 slider14:${tuner.bypass ? 1 : 0}<0,1,1{Active,Bypass}>Bypass
+slider15:${Math.round(tuner.sibilantGuard ?? 85)}<0,100,1>Sibilant Guard (%)
 
 in_pin:left input
 in_pin:right input
@@ -269,6 +270,24 @@ last_mouse_cap = 0;
 ratio_coeff = 1.0 - exp(-1.0 / (srate * 0.0015));
 gate_atk = 1.0 - exp(-1.0 / (srate * 0.004));
 gate_rel = 1.0 - exp(-1.0 / (srate * 0.025));
+
+// 2.8 kHz 2nd-order Butterworth HPF for sibilant/breath/unvoiced dry bypass
+sib_fc = max(1200, min(srate * 0.35, 2800));
+sib_w0 = 2.0 * $pi * sib_fc / srate;
+sib_c = cos(sib_w0);
+sib_a = sin(sib_w0) * 0.7071067811865475;
+sib_ia0 = 1.0 / (1.0 + sib_a);
+sib_b0 = (1.0 + sib_c) * 0.5 * sib_ia0;
+sib_b1 = -(1.0 + sib_c) * sib_ia0;
+sib_b2 = sib_b0;
+sib_a1 = -2.0 * sib_c * sib_ia0;
+sib_a2 = (1.0 - sib_a) * sib_ia0;
+sib_z1 = 0; sib_z2 = 0;
+sib_hf_env = 0; sib_tot_env = 0; sib_bypass = 0;
+sib_env_a = 1.0 - exp(-1.0 / (srate * 0.004));
+sib_atk_a = 1.0 - exp(-1.0 / (srate * 0.0025));
+sib_rel_a = 1.0 - exp(-1.0 / (srate * 0.015));
+sib_guard = ${((tuner.sibilantGuard ?? 85) * 0.01).toFixed(2)};
 
 ${maskInitLines}
 
@@ -478,6 +497,7 @@ wet_mix = slider14 > 0.5 ? 0.0 : (slider9 * 0.01);
 gate_db = slider10;
 out_lin = 10 ^ (slider13 / 20.0);
 ref_hz = slider12;
+sib_guard = max(0.0, min(1.0, slider15 * 0.01));
 
 slider11 == 1 ? (
   min_freq = 155; max_freq = 1100;
@@ -755,6 +775,19 @@ del_delta = abs(ratio_c - 1.0) < 0.0004 ? 0.0 : (1.0 - ratio_c);
   );
 );
 
+// Sibilant / breath / unvoiced consonant dry-bypass detector (2.8 kHz HPF)
+sib_hp = sib_b0 * mono + sib_z1;
+sib_z1 = sib_b1 * mono - sib_a1 * sib_hp + sib_z2;
+sib_z2 = sib_b2 * mono - sib_a2 * sib_hp;
+sib_hf_env += (sib_hp * sib_hp - sib_hf_env) * sib_env_a;
+sib_tot_env += (mono * mono - sib_tot_env) * sib_env_a;
+sib_hf_ratio = sib_tot_env > 0.00000001 ? sib_hf_env / sib_tot_env : 0.0;
+sib_det = max(0.0, min(1.0, (sib_hf_ratio - 0.28) / 0.22));
+sib_unv = !act_voiced && sib_tot_env > 0.000001 ? 0.85 : 0.0;
+sib_tgt = max(sib_det, sib_unv) * sib_guard;
+sib_coeff = sib_tgt > sib_bypass ? sib_atk_a : sib_rel_a;
+sib_bypass += (sib_tgt - sib_bypass) * sib_coeff;
+
 slider14 < 0.5 ? (
   a_del = max(4, min(ring_size - 4, act_delay));
   xfading ? (
@@ -768,8 +801,11 @@ slider14 < 0.5 ? (
     wet_r = read_hermite(ring_r, a_del);
   );
   dry_idx = (write_idx - nom_delay) & ring_mask;
-  spl0 = (ring_l[dry_idx] * (1.0 - wet_mix) + wet_l * wet_mix) * out_lin;
-  spl1 = (ring_r[dry_idx] * (1.0 - wet_mix) + wet_r * wet_mix) * out_lin;
+  dry_dl = ring_l[dry_idx];
+  dry_dr = ring_r[dry_idx];
+  eff_wet = wet_mix * (1.0 - sib_bypass);
+  spl0 = (dry_dl * (1.0 - eff_wet) + wet_l * eff_wet) * out_lin;
+  spl1 = (dry_dr * (1.0 - eff_wet) + wet_r * eff_wet) * out_lin;
 ) : (
   spl0 = in_l;
   spl1 = in_r;

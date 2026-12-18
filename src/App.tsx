@@ -41,6 +41,8 @@ import type {
   RecordingSignalMode,
   TunerSettings,
   VocalPreset,
+  EditableVocalNote,
+  GraphAnalysisData,
 } from './types/studio';
 
 const INITIAL_TUNER: TunerSettings = {
@@ -63,6 +65,17 @@ const INITIAL_TUNER: TunerSettings = {
   vibratoOnsetMs: 180,
   transposeSemitones: 0,
   referencePitchHz: 440,
+  qualityMode: 'low_latency',
+  sibilantGuard: 85,
+  midiTargetEnabled: false,
+  harmonyEnabled: false,
+  harmonyMix: 35,
+  harmonyVoices: [
+    { id: 'v1', enabled: true, degree: -2, gainDb: -4, pan: -0.55, delayMs: 11, detuneCents: -4, formantShiftSemitones: 0 },
+    { id: 'v2', enabled: true, degree: 2, gainDb: -4, pan: 0.55, delayMs: 14, detuneCents: 4, formantShiftSemitones: 0 },
+    { id: 'v3', enabled: false, degree: 4, gainDb: -6, pan: 0.78, delayMs: 18, detuneCents: 6, formantShiftSemitones: 0 },
+    { id: 'v4', enabled: false, degree: -7, gainDb: -7, pan: 0, delayMs: 9, detuneCents: 0, formantShiftSemitones: -2 },
+  ],
 };
 
 const INITIAL_MASTERING: MasteringChainSettings = {
@@ -125,6 +138,92 @@ export default function App() {
 
   const [activeView, setActiveView] = useState<NavigationView>('tuner');
   const [tuner, setTuner] = useState<TunerSettings>(INITIAL_TUNER);
+  const [graphAnalysis, setGraphAnalysis] = useState<GraphAnalysisData | null>(null);
+  const [graphNotes, setGraphNotes] = useState<EditableVocalNote[]>([]);
+  const [graphUndoStack, setGraphUndoStack] = useState<EditableVocalNote[][]>([]);
+  const [graphRedoStack, setGraphRedoStack] = useState<EditableVocalNote[][]>([]);
+  const [activeMidiTargetNote, setActiveMidiTargetNote] = useState<number | null>(null);
+
+  // Graceful Web MIDI API listener for live MIDI Target Pitch control
+  useEffect(() => {
+    const nav = navigator as Navigator & {
+      requestMIDIAccess?: () => Promise<{ inputs: { values: () => Iterable<{ onmidimessage: ((e: { data: Uint8Array | null }) => void) | null }> } }>;
+    };
+    if (!nav.requestMIDIAccess) return;
+    let cancelled = false;
+    nav
+      .requestMIDIAccess()
+      .then((access) => {
+        if (cancelled) return;
+        const onMsg = (e: { data: Uint8Array | null }) => {
+          if (!e.data || e.data.length < 3) return;
+          const [status, note, vel] = e.data;
+          const cmd = status & 0xf0;
+          if (cmd === 0x90 && vel > 0) {
+            setActiveMidiTargetNote(note);
+            engineRef.current?.setMidiTargetNote(note);
+          } else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) {
+            setActiveMidiTargetNote((cur) => {
+              if (cur === note) {
+                engineRef.current?.setMidiTargetNote(null);
+                return null;
+              }
+              return cur;
+            });
+          }
+        };
+        for (const input of access.inputs.values()) {
+          input.onmidimessage = onMsg;
+        }
+      })
+      .catch(() => {
+        // MIDI access not available or denied — ignore silently
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleAnalyzeGraphMode = () => {
+    if (!engineRef.current) return;
+    const result = engineRef.current.analyzeLoadedFileForGraphMode(
+      undefined,
+      renderFromStart ? fileStartOffsetSec : 0
+    );
+    if (!result) {
+      showNotice('error', 'Спочатку завантажте аудіофайл для аналізу Graph Mode.');
+      return;
+    }
+    setGraphAnalysis(result);
+    setGraphNotes(result.notes);
+    setGraphUndoStack([]);
+    setGraphRedoStack([]);
+    showNotice('info', `Глобальний аналіз Вітербі завершено: знайдено ${result.notes.length} нот.`);
+  };
+
+  const handleChangeGraphNotes = (next: EditableVocalNote[], pushUndo = true) => {
+    if (pushUndo) {
+      setGraphUndoStack((prev) => [...prev.slice(-24), graphNotes]);
+      setGraphRedoStack([]);
+    }
+    setGraphNotes(next);
+  };
+
+  const handleGraphUndo = () => {
+    if (graphUndoStack.length === 0) return;
+    const prev = graphUndoStack[graphUndoStack.length - 1];
+    setGraphRedoStack((r) => [...r, graphNotes]);
+    setGraphUndoStack((u) => u.slice(0, -1));
+    setGraphNotes(prev);
+  };
+
+  const handleGraphRedo = () => {
+    if (graphRedoStack.length === 0) return;
+    const next = graphRedoStack[graphRedoStack.length - 1];
+    setGraphUndoStack((u) => [...u, graphNotes]);
+    setGraphRedoStack((r) => r.slice(0, -1));
+    setGraphNotes(next);
+  };
   const [mastering, setMastering] = useState<MasteringChainSettings>(INITIAL_MASTERING);
   const [sourceMode, setSourceMode] = useState<InputSourceMode>('demo');
   const [loadedFileName, setLoadedFileName] = useState<string | null>(null);
@@ -496,7 +595,8 @@ export default function App() {
           setRenderProgress(pct);
         },
         undefined,
-        offsetForRender
+        offsetForRender,
+        graphNotes.length > 0 ? graphNotes : undefined
       );
 
       const baseName = (loadedFileMeta?.name ?? loadedFileName ?? 'vocal').replace(
@@ -909,6 +1009,17 @@ export default function App() {
               onClearSession={handleClearSession}
               onAutoDetectKey={handleAutoDetectKey}
               onOpenReaperModal={() => setReaperModalOpen(true)}
+              graphAnalysis={graphAnalysis}
+              graphNotes={graphNotes}
+              onAnalyzeGraphMode={handleAnalyzeGraphMode}
+              onChangeGraphNotes={handleChangeGraphNotes}
+              onGraphUndo={handleGraphUndo}
+              onGraphRedo={handleGraphRedo}
+              canGraphUndo={graphUndoStack.length > 0}
+              canGraphRedo={graphRedoStack.length > 0}
+              onRenderWithGraphEdits={handleRenderAndSaveFile}
+              isRenderingFile={isRenderingFile}
+              activeMidiTargetNote={activeMidiTargetNote}
             />
             <FileProcessorPanel
               fileMeta={loadedFileMeta}
