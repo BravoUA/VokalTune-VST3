@@ -12,10 +12,10 @@ cmake --build build --config Release --target VokalTune_VST3 VokalTune_AU vokalt
 ./build/Release/vokaltune_dsp_test || true
 
 echo "[3/3] Installing to user Audio Plug-Ins folders..."
-mkdir -p "$HOME/Library/Audio/Plug-Ins/VST3" "$HOME/Library/Audio/Plug-Ins/Components"
-rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/VokalTune.vst3"
+mkdir -p "$HOME/Library/Audio/Plug-Ins/VST3/BravoUA" "$HOME/Library/Audio/Plug-Ins/Components"
+rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/BravoUA/VokalTune.vst3"
 rm -rf "$HOME/Library/Audio/Plug-Ins/Components/VokalTune.component"
-cp -R build/VokalTune_artefacts/Release/VST3/VokalTune.vst3 "$HOME/Library/Audio/Plug-Ins/VST3/"
+cp -R build/VokalTune_artefacts/Release/VST3/VokalTune.vst3 "$HOME/Library/Audio/Plug-Ins/VST3/BravoUA/"
 cp -R build/VokalTune_artefacts/Release/AU/VokalTune.component "$HOME/Library/Audio/Plug-Ins/Components/"
 
-echo "Done! Re-scan plugins in REAPER and add VST3: VokalTune (or AU: VokalTune)."
+echo "Done! Re-scan plugins in REAPER and open Developers -> BravoUA."

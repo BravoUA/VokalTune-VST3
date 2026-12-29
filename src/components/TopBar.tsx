@@ -29,9 +29,14 @@ export function TopBar({
           e.preventDefault();
           onSelectView('tuner');
         }}
-        className="text-base font-bold tracking-tight text-[#242826] dark:text-[#E4E7E5] whitespace-nowrap shrink-0"
+        className="flex items-baseline gap-2 whitespace-nowrap shrink-0"
       >
-        VokalTune VST3
+        <span className="text-base font-bold tracking-tight text-[#242826] dark:text-[#E4E7E5]">
+          BravoUA
+        </span>
+        <span className="text-xs font-semibold tracking-wider text-[#4E6E64] dark:text-[#84A89B]">
+          VokalTune
+        </span>
       </a>
 
       <nav className="hidden md:flex items-center gap-7" aria-label="Основна навігація">

@@ -291,6 +291,14 @@ export function AutoTunePlugin({
     const p = activePreset.patch;
     return (
       (p.retuneSpeedMs !== undefined && p.retuneSpeedMs !== tuner.retuneSpeedMs) ||
+      (p.noteTransitionMs !== undefined &&
+        p.noteTransitionMs !== (tuner.noteTransitionMs ?? tuner.retuneSpeedMs)) ||
+      (p.toleranceCents !== undefined && p.toleranceCents !== (tuner.toleranceCents ?? 0)) ||
+      (p.toleranceTimeMs !== undefined && p.toleranceTimeMs !== (tuner.toleranceTimeMs ?? 0)) ||
+      (p.correctionEnabled !== undefined &&
+        p.correctionEnabled !== (tuner.correctionEnabled !== false)) ||
+      (p.correctionPercent !== undefined && p.correctionPercent !== (tuner.correctionPercent ?? 100)) ||
+      (p.vibratoEnabled !== undefined && p.vibratoEnabled !== (tuner.vibratoEnabled !== false)) ||
       (p.humanizePercent !== undefined && p.humanizePercent !== tuner.humanizePercent) ||
       (p.flexTunePercent !== undefined && p.flexTunePercent !== tuner.flexTunePercent) ||
       (p.vibratoControlPercent !== undefined &&
@@ -450,8 +458,9 @@ export function AutoTunePlugin({
         </div>
 
         <div className="hidden xl:flex items-center gap-2 text-xs font-semibold tracking-[0.18em] text-[#3E4441] dark:text-[#B9C1BC] select-none">
+          <span className="text-[#4E6E64] dark:text-[#84A89B]">BRAVOUA</span>
+          <span aria-hidden="true" className="text-[#9AA09C] dark:text-[#4F5854]">·</span>
           <span>VOKALTUNE</span>
-          <span className="text-[#4E6E64] dark:text-[#84A89B]">STUDIO</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

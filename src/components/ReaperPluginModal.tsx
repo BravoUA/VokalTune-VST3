@@ -20,8 +20,10 @@ interface ReaperPluginModalProps {
   selectedInputDeviceId: string;
   selectedOutputDeviceId: string;
   isExportingVst3?: boolean;
+  isExportingSuite?: boolean;
   onClose: () => void;
   onDownloadVst3Ara: () => void;
+  onDownloadSuite: () => void;
   onDownloadJsfx: () => void;
   onDownloadRfxChain: () => void;
   onDownloadLua: () => void;
@@ -36,8 +38,10 @@ export function ReaperPluginModal({
   selectedInputDeviceId,
   selectedOutputDeviceId,
   isExportingVst3 = false,
+  isExportingSuite = false,
   onClose,
   onDownloadVst3Ara,
+  onDownloadSuite,
   onDownloadJsfx,
   onDownloadRfxChain,
   onDownloadLua,
@@ -114,10 +118,10 @@ export function ReaperPluginModal({
             <Plug className="w-5 h-5 text-[#4E6E64] dark:text-[#84A89B] shrink-0" />
             <div className="min-w-0">
               <h2 id="reaper-modal-title" className="text-base font-semibold truncate">
-                Підключити або скачати для REAPER
+                BravoUA для REAPER
               </h2>
               <p className="text-xs text-[#565C59] dark:text-[#98A19C] truncate">
-                Поточний пресет: {rootName} · {scaleLabel} · {tuner.retuneSpeedMs} мс
+                Єдиний виробник (BrUA) · {rootName} · {scaleLabel} · {tuner.retuneSpeedMs} мс
               </p>
             </div>
           </div>
@@ -180,10 +184,10 @@ export function ReaperPluginModal({
               <div className="p-4 rounded-lg bg-[#E3EBE8] dark:bg-[#84A89B]/12 border border-[#A5BEB5] dark:border-[#84A89B]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <div className="text-sm font-semibold text-[#233731] dark:text-[#D9EAE3]">
-                    VokalTune VST3 / ARA2 — проєкт C++ (.zip)
+                    BravoUA — VokalTune VST3 / ARA2 (.zip)
                   </div>
                   <p className="text-xs text-[#3D524B] dark:text-[#A9BEB6] mt-1 leading-relaxed">
-                    Повний вихідний проєкт на JUCE 8 + ARA2 SDK із Auto Mode, Graph Mode (ручне перетягування нот мишкою), Auto Key та спокійною світлою/темною палітрою. Поточні налаштування ({rootName} · {scaleLabel} · {tuner.retuneSpeedMs} мс) вже записані в пресет.
+                    Повний вихідний проєкт на JUCE 8 + ARA2 SDK із виробником <span className="font-semibold">BravoUA</span> (код <span className="font-mono">BrUA</span>). Усі ваші VST3/AU групуються в одній папці <span className="font-mono">BravoUA/</span>.
                   </p>
                 </div>
                 <button
@@ -202,7 +206,7 @@ export function ReaperPluginModal({
               </div>
 
               <div className="p-3 rounded-lg bg-[#EAE7E0] dark:bg-[#171A19] border border-[#C6C1B6] dark:border-[#2E3432] text-xs text-[#4D5350] dark:text-[#AEB6B2] leading-relaxed">
-                Оскільки цей сервер працює на Linux, він не може напряму скомпілювати готовий файл <span className="font-mono">.vst3</span> для Windows. Усередині архіву — готовий до збірки проєкт (JUCE та ARA SDK завантажуються автоматично). Якщо плагін потрібен прямо зараз без збірки, скористайтеся вкладкою{' '}
+                Оскільки цей сервер працює на Linux, він не може напряму скомпілювати готовий файл <span className="font-mono">.vst3</span> для Windows. Усередині архіву — готовий до збірки проєкт (JUCE та ARA SDK завантажуються автоматично). Якщо плагіни потрібні прямо зараз без збірки, скористайтеся вкладкою{' '}
                 <button
                   type="button"
                   onClick={() => setTab('plugin')}
@@ -228,19 +232,19 @@ export function ReaperPluginModal({
                     2. Локально на Windows (1 клік)
                   </div>
                   <p className="text-[11px] text-[#565C59] dark:text-[#98A19C] leading-relaxed">
-                    За наявності Visual Studio Build Tools (C++), CMake та Git запустіть <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">build_windows.bat</span>. Плагін збереться та скопіюється у вашу системну теку VST3 автоматично.
+                    За наявності Visual Studio Build Tools (C++), CMake та Git запустіть <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">build_windows.bat</span>. Плагін збереться та скопіюється у теку <span className="font-mono">VST3\BravoUA\</span> автоматично.
                   </p>
                 </div>
               </div>
 
               <div className="space-y-2 text-xs border-t border-[#C6C1B6] dark:border-[#2E3432] pt-4">
-                <div className="font-semibold">Активація ARA2 у REAPER:</div>
+                <div className="font-semibold">Активація в одному вікні у REAPER:</div>
                 <ol className="list-decimal list-inside space-y-1.5 text-[#4D5350] dark:text-[#AEB6B2] leading-relaxed">
                   <li>
-                    Після збірки переконайтеся, що <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">VokalTune.vst3</span> лежить у <span className="font-mono">%LOCALAPPDATA%\Programs\Common\VST3\</span> (скрипт робить це сам), і перезапустіть REAPER.
+                    Після збірки переконайтеся, що <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">VokalTune.vst3</span> лежить у <span className="font-mono">%LOCALAPPDATA%\Programs\Common\VST3\BravoUA\</span>, і перезапустіть REAPER.
                   </li>
                   <li>
-                    Додайте <span className="font-mono font-semibold text-[#3B584F] dark:text-[#9EBFAF]">VST3: VokalTune</span> у вікні FX на доріжку з вокалом (працює і як звичайний VST3 у реальному часі, і як ARA2-плагін).
+                    У вікні FX відкрийте <span className="font-mono font-semibold text-[#3B584F] dark:text-[#9EBFAF]">Developers → BravoUA</span> — там разом відображаються всі ваші VST3 та JSFX плагіни.
                   </li>
                   <li>
                     Для ручного редагування вокального кліпу перемкніть плагін у <span className="font-semibold text-[#242826] dark:text-[#E4E7E5]">Graph Mode</span>: тягніть ноти вгору/вниз (<span className="font-mono">Shift</span> — точне налаштування, подвійний клік — скидання).
@@ -250,34 +254,51 @@ export function ReaperPluginModal({
             </>
           ) : tab === 'plugin' ? (
             <>
-              {/* Primary Native JSFX Plugin Download */}
+              {/* Primary BravoUA JSFX Suite Download */}
               <div className="p-4 rounded-lg bg-[#E3EBE8] dark:bg-[#84A89B]/12 border border-[#A5BEB5] dark:border-[#84A89B]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <div className="text-sm font-semibold text-[#233731] dark:text-[#D9EAE3]">
-                    VokalTune_AutoTune.jsfx — нативний плагін REAPER
+                    Комплект BravoUA (.zip — 6 плагінів)
                   </div>
                   <p className="text-xs text-[#3D524B] dark:text-[#A9BEB6] mt-1 leading-relaxed">
-                    Повноцінний робочий плагін для REAPER (Windows, macOS, Linux). Не потребує компіляції чи встановлення — містить YIN-автотюн, вібрато, транспонування, вбудований індикатор нот і клавіатуру ладу з вашими поточними налаштуваннями.
+                    Усі ваші JSFX-плагіни в одній папці <span className="font-mono">BravoUA/</span>: VokalTune, De-Esser, Vocal EQ, Vocal Compressor, Warm Saturator і Master Limiter — у єдиному стилі та в одному вікні у REAPER.
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={onDownloadJsfx}
-                  className="flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-md bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] hover:bg-[#3F5B52] dark:hover:bg-[#96B7AB] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  disabled={isExportingSuite}
+                  onClick={onDownloadSuite}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-md bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] hover:bg-[#3F5B52] dark:hover:bg-[#96B7AB] disabled:opacity-60 disabled:cursor-wait transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Download className="w-4 h-4" />
-                  Скачати .jsfx
+                  {isExportingSuite ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  {isExportingSuite ? 'Пакування...' : 'Скачати комплект'}
                 </button>
               </div>
 
               {/* Companion files */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-3.5 rounded-lg bg-[#EAE7E0] dark:bg-[#232826] border border-[#C6C1B6] dark:border-[#333A37] flex items-center justify-between gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 rounded-lg bg-[#EAE7E0] dark:bg-[#232826] border border-[#C6C1B6] dark:border-[#333A37] flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold">Ланцюг ефектів (.RfxChain)</div>
-                    <div className="text-[11px] text-[#5A605D] dark:text-[#98A19C] mt-0.5">
-                      VokalTune JSFX + De-Esser + ReaEQ + ReaComp + Limiter
-                    </div>
+                    <div className="text-xs font-semibold truncate">Тільки Auto-Tune</div>
+                    <div className="text-[11px] text-[#5A605D] dark:text-[#98A19C] truncate">.jsfx</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onDownloadJsfx}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded border border-[#B8B3A7] dark:border-[#3E4542] bg-[#F2F0EB] dark:bg-[#1A1E1D] hover:border-[#4E6E64] shrink-0 cursor-pointer"
+                  >
+                    .jsfx
+                  </button>
+                </div>
+
+                <div className="p-3 rounded-lg bg-[#EAE7E0] dark:bg-[#232826] border border-[#C6C1B6] dark:border-[#333A37] flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold truncate">Ланцюг 6 FX</div>
+                    <div className="text-[11px] text-[#5A605D] dark:text-[#98A19C] truncate">BravoUA</div>
                   </div>
                   <button
                     type="button"
@@ -288,12 +309,10 @@ export function ReaperPluginModal({
                   </button>
                 </div>
 
-                <div className="p-3.5 rounded-lg bg-[#EAE7E0] dark:bg-[#232826] border border-[#C6C1B6] dark:border-[#333A37] flex items-center justify-between gap-3">
+                <div className="p-3 rounded-lg bg-[#EAE7E0] dark:bg-[#232826] border border-[#C6C1B6] dark:border-[#333A37] flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold">Скрипт авто-додавання (.lua)</div>
-                    <div className="text-[11px] text-[#5A605D] dark:text-[#98A19C] mt-0.5">
-                      Додає плагін на обраний трек і вмикає моніторинг
-                    </div>
+                    <div className="text-xs font-semibold truncate">Авто-скрипт</div>
+                    <div className="text-[11px] text-[#5A605D] dark:text-[#98A19C] truncate">ReaScript</div>
                   </div>
                   <button
                     type="button"
@@ -311,11 +330,11 @@ export function ReaperPluginModal({
                 <div className="font-semibold">Як встановити за 3 кроки:</div>
                 <ol className="list-decimal list-inside space-y-2 text-[#4D5350] dark:text-[#AEB6B2] leading-relaxed">
                   <li>
-                    Завантажте <span className="font-mono font-semibold text-[#242826] dark:text-[#E4E7E5]">VokalTune_AutoTune.jsfx</span> і скопіюйте в теку <span className="font-mono">Effects</span> вашого REAPER:
+                    Розпакуйте архів і скопіюйте папку <span className="font-mono font-semibold text-[#242826] dark:text-[#E4E7E5]">BravoUA/</span> у теку <span className="font-mono">Effects</span> вашого REAPER:
                     <div className="mt-1.5 space-y-1.5">
                       {[
-                        { key: 'win', label: 'Windows', path: '%APPDATA%\\REAPER\\Effects\\' },
-                        { key: 'mac', label: 'macOS', path: '~/Library/Application Support/REAPER/Effects/' },
+                        { key: 'win', label: 'Windows', path: '%APPDATA%\\REAPER\\Effects\\BravoUA\\' },
+                        { key: 'mac', label: 'macOS', path: '~/Library/Application Support/REAPER/Effects/BravoUA/' },
                       ].map((item) => (
                         <div
                           key={item.key}
@@ -345,7 +364,7 @@ export function ReaperPluginModal({
                     У REAPER відкрийте вікно <span className="font-semibold text-[#242826] dark:text-[#E4E7E5]">FX</span> на вокальній доріжці та натисніть <span className="font-mono font-semibold text-[#242826] dark:text-[#E4E7E5]">F5</span> (оновити список).
                   </li>
                   <li>
-                    Знайдіть у пошуку <span className="font-mono font-semibold text-[#3B584F] dark:text-[#9EBFAF]">VokalTune Auto-Tune</span> (розділ JS) і двічі клікніть, щоб додати на трек.
+                    Відкрийте <span className="font-mono font-semibold text-[#3B584F] dark:text-[#9EBFAF]">Developers → BravoUA</span> — усі 6 плагінів будуть разом в одному вікні.
                   </li>
                 </ol>
 

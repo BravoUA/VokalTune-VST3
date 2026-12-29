@@ -259,6 +259,7 @@ export default function App() {
   const [activeTakeId, setActiveTakeId] = useState<string | null>(null);
   const [reaperModalOpen, setReaperModalOpen] = useState(false);
   const [isExportingVst3, setIsExportingVst3] = useState(false);
+  const [isExportingSuite, setIsExportingSuite] = useState(false);
   const [selectedInputDeviceId, setSelectedInputDeviceId] = useState('');
   const [selectedOutputDeviceId, setSelectedOutputDeviceId] = useState('');
   const takeCounterRef = useRef(1);
@@ -722,8 +723,43 @@ export default function App() {
     triggerBlobDownload(content, 'text/plain;charset=utf-8', 'VokalTune_AutoTune.jsfx');
     showNotice(
       'info',
-      'Завантажено плагін REAPER (VokalTune_AutoTune.jsfx). Скопіюйте його в папку Effects у REAPER та оновіть список FX.'
+      'Завантажено VokalTune_AutoTune.jsfx (BravoUA). Покладіть його в Effects/BravoUA/ у REAPER та натисніть F5.'
     );
+  };
+
+  const handleExportBravoUaSuiteZip = async () => {
+    if (isExportingSuite) return;
+    setIsExportingSuite(true);
+    try {
+      const response = await fetch('/api/export/bravoua-suite-zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tuner, mastering }),
+      });
+      if (!response.ok) {
+        let message = 'Не вдалося сформувати архів BravoUA.';
+        try {
+          const payload = (await response.json()) as { error?: string };
+          if (payload?.error) message = payload.error;
+        } catch {
+          // ignore non-JSON error payload
+        }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      triggerBlobDownload(blob, 'application/zip', 'BravoUA_REAPER_Suite.zip');
+      showNotice(
+        'info',
+        'Завантажено комплект BravoUA_REAPER_Suite.zip (6 плагінів у папці BravoUA/ + .RfxChain + .lua). Скопіюйте папку в Effects у REAPER та натисніть F5.'
+      );
+    } catch (err) {
+      showNotice(
+        'error',
+        err instanceof Error ? err.message : 'Помилка формування архіву BravoUA.'
+      );
+    } finally {
+      setIsExportingSuite(false);
+    }
   };
 
   const handleExportVst3AraZip = async () => {
@@ -746,10 +782,10 @@ export default function App() {
         throw new Error(message);
       }
       const blob = await response.blob();
-      triggerBlobDownload(blob, 'application/zip', 'VokalTune_VST3_ARA2_Project.zip');
+      triggerBlobDownload(blob, 'application/zip', 'BravoUA_VokalTune_VST3_ARA2_Project.zip');
       showNotice(
         'info',
-        'Завантажено архів VokalTune_VST3_ARA2_Project.zip із вашими поточними налаштуваннями. Відкрийте README всередині для збірки (1 клік на Windows або GitHub Actions).'
+        'Завантажено архів BravoUA_VokalTune_VST3_ARA2_Project.zip (виробник: BravoUA). Відкрийте README всередині для збірки.'
       );
     } catch (err) {
       showNotice(
@@ -763,14 +799,14 @@ export default function App() {
 
   const handleExportRfxChain = () => {
     const content = generateReaperFxChain(tuner, mastering);
-    triggerBlobDownload(content, 'text/plain;charset=utf-8', 'VokalTune_Chain.RfxChain');
-    showNotice('info', 'Завантажено REAPER FX Chain (VokalTune_Chain.RfxChain).');
+    triggerBlobDownload(content, 'text/plain;charset=utf-8', 'BravoUA_Vocal_Chain.RfxChain');
+    showNotice('info', 'Завантажено повний ланцюг BravoUA (BravoUA_Vocal_Chain.RfxChain).');
   };
 
   const handleExportLuaScript = () => {
     const content = generateReaperLuaScript(tuner);
-    triggerBlobDownload(content, 'text/plain;charset=utf-8', 'VokalTune_Setup.lua');
-    showNotice('info', 'Завантажено ReaScript (VokalTune_Setup.lua) для автоматичного налаштування доріжки.');
+    triggerBlobDownload(content, 'text/plain;charset=utf-8', 'BravoUA_Setup.lua');
+    showNotice('info', 'Завантажено ReaScript (BravoUA_Setup.lua) для автоматичного налаштування доріжки.');
   };
 
   const handleSelectInputDevice = async (deviceId: string) => {
@@ -1091,8 +1127,10 @@ export default function App() {
             mastering={mastering}
             capturedNotes={capturedNotes}
             isExportingVst3={isExportingVst3}
+            isExportingSuite={isExportingSuite}
             onExportMidi={handleExportMidi}
             onExportVst3Ara={() => void handleExportVst3AraZip()}
+            onExportSuite={() => void handleExportBravoUaSuiteZip()}
             onExportJsfx={handleExportJsfx}
             onExportRfxChain={handleExportRfxChain}
             onExportLuaScript={handleExportLuaScript}
@@ -1116,8 +1154,10 @@ export default function App() {
         selectedInputDeviceId={selectedInputDeviceId}
         selectedOutputDeviceId={selectedOutputDeviceId}
         isExportingVst3={isExportingVst3}
+        isExportingSuite={isExportingSuite}
         onClose={() => setReaperModalOpen(false)}
         onDownloadVst3Ara={() => void handleExportVst3AraZip()}
+        onDownloadSuite={() => void handleExportBravoUaSuiteZip()}
         onDownloadJsfx={handleExportJsfx}
         onDownloadRfxChain={handleExportRfxChain}
         onDownloadLua={handleExportLuaScript}

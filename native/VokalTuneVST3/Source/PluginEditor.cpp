@@ -545,8 +545,8 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
     setLookAndFeel(&lookAndFeel_);
 
     // Row 1: Top bar
-    brandLabel_.setText("VOKALTUNE  VST3 / ARA2", juce::dontSendNotification);
-    brandLabel_.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
+    brandLabel_.setText("BRAVOUA  ·  VOKALTUNE", juce::dontSendNotification);
+    brandLabel_.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
     brandLabel_.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(brandLabel_);
 
@@ -721,6 +721,15 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
             syncingLink_ = false;
         }
     };
+    linkButton_.onClick = [this] {
+        if (!syncingLink_ && linkButton_.getToggleState()) {
+            syncingLink_ = true;
+            if (auto* p = processor_.apvts.getParameter(vokaltune::params::kNoteTransition)) {
+                p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(retuneKnob_->slider.getValue())));
+            }
+            syncingLink_ = false;
+        }
+    };
 
     vibratoLabel_.setText("VIBRATO", juce::dontSendNotification);
     vibratoLabel_.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
@@ -888,10 +897,11 @@ void VokalTuneAudioProcessorEditor::updateToggleLabels() {
     formantModeButton_.setButtonText(formantModeButton_.getToggleState() ? "Corrected" : "Non-Corr");
     harmonyButton_.setButtonText(harmonyButton_.getToggleState() ? "Harmony ON" : "Harmony Off");
 
-    const int vibPct = static_cast<int>(std::lround(vibratoSlider_.getValue() + 100.0));
+    const bool vibEnabled = vibratoOnButton_.getToggleState();
+    const int vibPct = vibEnabled ? static_cast<int>(std::lround(vibratoSlider_.getValue() + 100.0)) : 100;
     vibratoReadout_.setText(juce::String(vibPct) + "%", juce::dontSendNotification);
-    vibratoSlider_.setEnabled(vibratoOnButton_.getToggleState());
-    vibratoSlider_.setAlpha(vibratoOnButton_.getToggleState() ? 1.0f : 0.45f);
+    vibratoSlider_.setEnabled(vibEnabled);
+    vibratoSlider_.setAlpha(vibEnabled ? 1.0f : 0.45f);
 
     const int corrPct = static_cast<int>(std::lround(correctionKnob_->slider.getValue()));
     correctionReadout_.setText(juce::String(corrPct) + "%", juce::dontSendNotification);
@@ -1038,7 +1048,7 @@ void VokalTuneAudioProcessorEditor::resized() {
 
     // Row 1: Top bar (44 px)
     auto top = r.removeFromTop(44).reduced(14, 8);
-    brandLabel_.setBounds(top.removeFromLeft(220));
+    brandLabel_.setBounds(top.removeFromLeft(290));
     bypassButton_.setBounds(top.removeFromRight(84));
     top.removeFromRight(6);
     themeButton_.setBounds(top.removeFromRight(58));

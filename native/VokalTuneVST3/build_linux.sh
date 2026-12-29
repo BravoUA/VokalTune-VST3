@@ -11,9 +11,9 @@ cmake --build build --target VokalTune_VST3 vokaltune_dsp_test --parallel
 
 ./build/vokaltune_dsp_test || true
 
-echo "[3/3] Installing to ~/.vst3..."
-mkdir -p "$HOME/.vst3"
-rm -rf "$HOME/.vst3/VokalTune.vst3"
-cp -R build/VokalTune_artefacts/Release/VST3/VokalTune.vst3 "$HOME/.vst3/"
+echo "[3/3] Installing to ~/.vst3/BravoUA..."
+mkdir -p "$HOME/.vst3/BravoUA"
+rm -rf "$HOME/.vst3/BravoUA/VokalTune.vst3"
+cp -R build/VokalTune_artefacts/Release/VST3/VokalTune.vst3 "$HOME/.vst3/BravoUA/"
 
-echo "Done! Re-scan VST3 plugins in REAPER and add VST3: VokalTune."
+echo "Done! Re-scan VST3 plugins in REAPER and open Developers -> BravoUA."

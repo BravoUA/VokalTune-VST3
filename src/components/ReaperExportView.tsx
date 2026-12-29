@@ -12,6 +12,7 @@ interface ReaperExportViewProps {
   mastering: MasteringChainSettings;
   capturedNotes: CapturedMidiNote[];
   isExportingVst3?: boolean;
+  isExportingSuite?: boolean;
   onExportMidi: (opts: {
     bpm: number;
     quantizeGrid: 'free' | '1/16' | '1/8';
@@ -19,6 +20,7 @@ interface ReaperExportViewProps {
     trackName: string;
   }) => void;
   onExportVst3Ara: () => void;
+  onExportSuite: () => void;
   onExportJsfx: () => void;
   onExportRfxChain: () => void;
   onExportLuaScript: () => void;
@@ -30,8 +32,10 @@ export function ReaperExportView({
   tuner,
   capturedNotes,
   isExportingVst3 = false,
+  isExportingSuite = false,
   onExportMidi,
   onExportVst3Ara,
+  onExportSuite,
   onExportJsfx,
   onExportRfxChain,
   onExportLuaScript,
@@ -84,10 +88,10 @@ export function ReaperExportView({
         <div className="lg:col-span-5 bg-[#F2F0EB] dark:bg-[#1D2120] border border-[#C2BDB2] dark:border-[#333A37] rounded-xl p-5 space-y-5">
           <div>
             <h2 className="text-base font-semibold text-[#242826] dark:text-[#E4E7E5]">
-              Скачати плагін для REAPER
+              BravoUA для REAPER
             </h2>
             <p className="text-xs text-[#565C59] dark:text-[#98A19C] mt-1 leading-relaxed">
-              Нативний плагін формату JSFX (.jsfx) працює прямо всередині REAPER на Windows, macOS і Linux без компіляції. У файл одразу записані ваші поточні налаштування ({rootName}, {tuner.retuneSpeedMs} мс).
+              Усі плагіни мають єдиного виробника <span className="font-semibold text-[#242826] dark:text-[#E4E7E5]">BravoUA</span> і складаються в одну папку <span className="font-mono">BravoUA/</span>, щоб у REAPER вони відкривалися разом в одному вікні FX (поточний пресет: {rootName}, {tuner.retuneSpeedMs} мс).
             </p>
           </div>
 
@@ -95,16 +99,40 @@ export function ReaperExportView({
             <div className="p-4 bg-[#E3EBE8] dark:bg-[#84A89B]/12 border border-[#A5BEB5] dark:border-[#84A89B]/35 rounded-lg flex items-center justify-between gap-3">
               <div>
                 <div className="text-sm font-semibold text-[#233731] dark:text-[#D9EAE3]">
-                  VokalTune Auto-Tune (.jsfx)
+                  Весь комплект BravoUA (.zip)
                 </div>
-                <div className="text-xs text-[#3D524B] dark:text-[#A9BEB6] mt-0.5">
-                  Автотюн, вібрато, транспонування, вбудований індикатор нот
+                <div className="text-xs text-[#3D524B] dark:text-[#A9BEB6] mt-0.5 leading-relaxed">
+                  6 плагінів в одній папці: VokalTune, De-Esser, Vocal EQ, Comp, WarmSat, Limiter + .RfxChain + .lua
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isExportingSuite}
+                onClick={onExportSuite}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] hover:bg-[#3F5B52] dark:hover:bg-[#96B7AB] disabled:opacity-60 disabled:cursor-wait cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                {isExportingSuite ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {isExportingSuite ? 'Пакую...' : 'Скачати все'}
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-[#EAE7E0] dark:bg-[#171A19] border border-[#C6C1B6] dark:border-[#2E3432] rounded-lg flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-[#242826] dark:text-[#E4E7E5]">
+                  Тільки VokalTune Auto-Tune (.jsfx)
+                </div>
+                <div className="text-xs text-[#565C59] dark:text-[#98A19C] mt-0.5">
+                  Автотюн, вібрато, форманта, вбудований індикатор нот
                 </div>
               </div>
               <button
                 type="button"
                 onClick={onExportJsfx}
-                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#4E6E64] dark:bg-[#84A89B] text-[#F4F2EC] dark:text-[#151817] hover:bg-[#3F5B52] dark:hover:bg-[#96B7AB] cursor-pointer shrink-0 whitespace-nowrap"
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-[#F2F0EB] dark:bg-[#232826] border border-[#B8B3A7] dark:border-[#3A413E] hover:border-[#4E6E64] text-[#3B584F] dark:text-[#9EBFAF] cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 .jsfx
@@ -118,7 +146,7 @@ export function ReaperExportView({
                   VST3 / ARA2 проєкт (C++ · .zip)
                 </div>
                 <div className="text-xs text-[#5E4D37] dark:text-[#C6B59E] mt-0.5 leading-relaxed">
-                  JUCE 8 + ARA2, Auto та Graph Mode. Збірка через GitHub Actions або 1-клік скрипт Windows.
+                  BravoUA (BrUA) · JUCE 8 + ARA2, Auto та Graph Mode. Збірка через GitHub Actions або Windows.
                 </div>
               </div>
               <button
@@ -142,7 +170,7 @@ export function ReaperExportView({
                   Ланцюг ефектів (.RfxChain)
                 </div>
                 <div className="text-xs text-[#565C59] dark:text-[#98A19C] mt-0.5">
-                  VokalTune JSFX + De-Esser + ReaEQ + ReaComp + Limiter
+                  Усі 6 плагінів BravoUA в одному ланцюзі
                 </div>
               </div>
               <button
@@ -161,7 +189,7 @@ export function ReaperExportView({
                   Скрипт авто-додавання (.lua)
                 </div>
                 <div className="text-xs text-[#565C59] dark:text-[#98A19C] mt-0.5">
-                  Вмикає моніторинг, додає VokalTune JSFX і відкриває його вікно
+                  Вмикає моніторинг, додає VokalTune із папки BravoUA
                 </div>
               </div>
               <button
@@ -177,22 +205,22 @@ export function ReaperExportView({
 
           <div className="border-t border-[#C6C1B6] dark:border-[#2E3432] pt-4 space-y-2.5 text-xs text-[#4D5350] dark:text-[#AEB6B2]">
             <div className="font-semibold text-[#242826] dark:text-[#E4E7E5]">
-              Встановлення у REAPER:
+              Як зібрати всі плагіни в одному вікні у REAPER:
             </div>
             <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
               <li>
-                У REAPER відкрийте <span className="font-medium text-[#242826] dark:text-[#E4E7E5]">Options → Show REAPER resource path</span> і перейдіть у теку <span className="font-mono">Effects</span>.
+                Відкрийте <span className="font-medium text-[#242826] dark:text-[#E4E7E5]">Options → Show REAPER resource path</span> і перейдіть у теку <span className="font-mono">Effects</span>.
               </li>
               <li>
-                Скопіюйте туди файл <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">VokalTune_AutoTune.jsfx</span>:
+                Скопіюйте туди папку <span className="font-mono text-[#242826] dark:text-[#E4E7E5]">BravoUA/</span> з архіву:
                 <div className="mt-1 font-mono text-[11px] text-[#2B302D] dark:text-[#C8CECB] bg-[#E6E2DA] dark:bg-[#151817] px-2.5 py-1.5 rounded border border-[#C6C1B6] dark:border-[#2E3432]">
-                  Win: %APPDATA%\REAPER\Effects\
+                  Win: %APPDATA%\REAPER\Effects\BravoUA\
                   <br />
-                  macOS: ~/Library/Application Support/REAPER/Effects/
+                  macOS: ~/Library/Application Support/REAPER/Effects/BravoUA/
                 </div>
               </li>
               <li>
-                Натисніть <span className="font-mono font-medium text-[#242826] dark:text-[#E4E7E5]">F5</span> у вікні FX і додайте <span className="font-mono text-[#3B584F] dark:text-[#9EBFAF] font-medium">JS: VokalTune Auto-Tune</span> на доріжку.
+                Натисніть <span className="font-mono font-medium text-[#242826] dark:text-[#E4E7E5]">F5</span> у вікні FX і відкрийте <span className="font-mono text-[#3B584F] dark:text-[#9EBFAF] font-medium">Developers → BravoUA</span> — усі ваші JSFX і VST3 будуть разом.
               </li>
             </ol>
           </div>

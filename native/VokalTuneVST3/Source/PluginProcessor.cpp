@@ -226,6 +226,7 @@ void VokalTuneAudioProcessor::applyFactoryPreset(int index) {
     const auto& p = kFactoryPresets[safe];
     setParamDenorm(apvts, vokaltune::params::kCorrectionEnabled, 1.0f);
     setParamDenorm(apvts, vokaltune::params::kCorrectionPercent, 100.0f);
+    setParamDenorm(apvts, vokaltune::params::kLinkSpeedTransition, 0.0f);
     setParamDenorm(apvts, vokaltune::params::kRetuneSpeed, p.retuneMs);
     setParamDenorm(apvts, vokaltune::params::kNoteTransition, p.transitionMs);
     setParamDenorm(apvts, vokaltune::params::kToleranceCents, 0.0f);

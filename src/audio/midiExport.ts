@@ -168,15 +168,15 @@ export function generateReaperJsfxPlugin(tuner: TunerSettings): string {
     .map((v, i) => `scale_mask[${i}] = ${v ? 1 : 0};`)
     .join(' ');
 
-  return `desc:VokalTune Auto-Tune (REAPER Studio)
-tags:pitch vocal autotune correction
-author:VokalTune Studio
+  return `desc:BravoUA - VokalTune Auto-Tune
+tags:pitch vocal autotune correction bravoua
+author:BravoUA
 
-// Real-time vocal pitch correction plugin (JSFX / EEL2) with interactive UI.
-// Install: copy this file to REAPER/Effects/ and press F5 in the FX Browser.
-// Windows: %APPDATA%\\REAPER\\Effects\\
-// macOS:   ~/Library/Application Support/REAPER/Effects/
-// Linux:   ~/.config/REAPER/Effects/
+// Real-time vocal pitch correction plugin (JSFX / EEL2) by BravoUA.
+// Install: copy the "BravoUA" folder to REAPER/Effects/ and press F5 in FX Browser.
+// Windows: %APPDATA%\\REAPER\\Effects\\BravoUA\\
+// macOS:   ~/Library/Application Support/REAPER/Effects/BravoUA/
+// Linux:   ~/.config/REAPER/Effects/BravoUA/
 
 slider1:${root}<0,11,1{C,C#,D,D#,E,F,F#,G,G#,A,A#,B}>Key (Root Note)
 slider2:${scaleIdx}<0,8,1{Chromatic,Major,Minor,Harmonic Minor,Melodic Minor,Dorian,Phrygian,Minor Pentatonic,Major Pentatonic}>Scale
@@ -291,6 +291,8 @@ in_env = 0;
 out_env = 0;
 prev_root = -1;
 prev_scale = -1;
+prev_speed = -1;
+prev_trans = -1;
 last_mouse_cap = 0;
 drag_id = 0;
 drag_start_y = 0;
@@ -404,6 +406,16 @@ function sync_params() (
   );
   prev_root = cur_root;
   prev_scale = cur_scale;
+
+  slider21 > 0.5 && prev_speed >= 0 ? (
+    abs(slider3 - prev_speed) > 0.001 && abs(slider18 - prev_trans) <= 0.001 ? (
+      slider18 = slider3;
+    ) : abs(slider18 - prev_trans) > 0.001 && abs(slider3 - prev_speed) <= 0.001 ? (
+      slider3 = slider18;
+    );
+  );
+  prev_speed = slider3;
+  prev_trans = slider18;
 
   speed_ms = max(0.1, min(800.0, slider3));
   trans_ms = max(0.1, min(800.0, slider18));
@@ -902,7 +914,7 @@ hop_cnt >= hop_size ? (
 
     total_shift = max(-12.0, min(12.0, cur_shift + vib_off + transpose_st));
     target_ratio = 2.0 ^ (total_shift / 12.0);
-    update_formant_tilt(total_shift, formant_on && corr_on);
+    update_formant_tilt(total_shift, formant_on);
     disp_detected = 1;
     disp_midi = locked_midi;
     disp_cents = max(-100, min(100, cent_err));
@@ -1007,10 +1019,13 @@ gfx_rect(0, 0, gfx_w, 40);
 gfx_set(0.22, 0.25, 0.24, 1);
 gfx_line(0, 40, gfx_w, 40);
 
-gfx_setfont(1, "Arial", 14, 'b');
+gfx_setfont(1, "Arial", 12, 'b');
+gfx_set(0.52, 0.66, 0.61, 1);
+gfx_x = 14; gfx_y = 13;
+gfx_drawstr("BRAVOUA");
 gfx_set(0.88, 0.90, 0.89, 1);
-gfx_x = 14; gfx_y = 11;
-gfx_drawstr("VOKALTUNE STUDIO");
+gfx_x = 80; gfx_y = 13;
+gfx_drawstr("· VOKALTUNE");
 
 // Key selector button
 set_note_str(floor(slider1 + 0.5));
@@ -1120,11 +1135,22 @@ gfx_line(vsx + vsw * 0.5, vsy - 4, vsx + vsw * 0.5, vsy + vsh + 4);
 thx = vsx + vsw * vnorm;
 gfx_set(0.90, 0.92, 0.90, 1);
 gfx_rect(thx - 4, vsy - 5, 8, vsh + 10);
-// Mouse drag on vibrato slider
-(mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6 && mouse_x <= vsx + vsw + 6 && mouse_y >= vsy - 10 && mouse_y <= vsy + vsh + 10 ? (
-  drag_id = 50;
+// Mouse drag on vibrato slider (locked when VIB OFF; double-click resets to 100%)
+slider22 > 0.5 && (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6 && mouse_x <= vsx + vsw + 6 && mouse_y >= vsy - 10 && mouse_y <= vsy + vsh + 10 ? (
+  now_vt = time_precise();
+  (last_click_id == 50 && (now_vt - last_click_time) < 0.32) ? (
+    last_click_id = -1;
+    drag_id = 0;
+    slider6 = 100;
+    slider_automate(slider6);
+    sync_params();
+  ) : (
+    last_click_id = 50;
+    last_click_time = now_vt;
+    drag_id = 50;
+  );
 );
-drag_id == 50 && (mouse_cap & 1) ? (
+slider22 > 0.5 && drag_id == 50 && (mouse_cap & 1) ? (
   slider6 = max(0, min(200, floor(((mouse_x - vsx) / vsw) * 200 + 0.5)));
   slider_automate(slider6);
   sync_params();
@@ -1287,13 +1313,19 @@ last_mouse_cap = mouse_cap;
 }
 
 /**
- * Generates a working REAPER .RfxChain referencing the real VokalTune_AutoTune.jsfx plugin
- * plus stock REAPER mastering processors matching the user's current settings.
+ * Generates a working REAPER .RfxChain referencing the complete BravoUA
+ * JSFX suite placed in REAPER/Effects/BravoUA/.
  */
 export function generateReaperFxChain(
   tuner: TunerSettings,
   mastering: MasteringChainSettings
 ): string {
+  const pad64 = (vals: Array<string | number>): string => {
+    const out = vals.map(String);
+    while (out.length < 64) out.push('-');
+    return out.slice(0, 64).join(' ');
+  };
+
   const root = Math.max(0, Math.min(11, Math.round(tuner.rootNote)));
   const scaleIdx = getScaleIndex(tuner.scaleId);
   const inputIdx = getInputTypeIndex(tuner.inputType);
@@ -1302,7 +1334,7 @@ export function generateReaperFxChain(
   const speedMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.retuneSpeedMs).toFixed(1))));
   const transMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.noteTransitionMs ?? speedMs).toFixed(1))));
   const vibDisp = Math.max(0, Math.min(200, Math.round(100 + (tuner.vibratoControlPercent ?? 0))));
-  const sliders = [
+  const tunerSliders = pad64([
     root,
     scaleIdx,
     speedMs,
@@ -1326,48 +1358,68 @@ export function generateReaperFxChain(
     tuner.linkSpeedTransition ? 1 : 0,
     tuner.vibratoEnabled !== false ? 1 : 0,
     tuner.formantPreserve ? 1 : 0,
-  ].join(' ');
+  ]);
 
-  return `// REAPER FX Chain generated by VokalTune Studio
-// Requires VokalTune_AutoTune.jsfx placed in REAPER/Effects/
+  const deEsserSliders = pad64([
+    Math.round(mastering.deEsserFreqHz),
+    mastering.deEsserThresholdDb.toFixed(1),
+    6,
+    mastering.deEsserEnabled ? 0 : 1,
+  ]);
+  const eqSliders = pad64([
+    Math.round(mastering.eqLowCutHz),
+    mastering.eqPresenceDb.toFixed(1),
+    mastering.eqAirDb.toFixed(1),
+    mastering.eqEnabled ? 0 : 1,
+  ]);
+  const compSliders = pad64([
+    mastering.compThresholdDb.toFixed(1),
+    mastering.compRatio.toFixed(1),
+    Math.round(mastering.compAttackMs),
+    Math.round(mastering.compReleaseMs),
+    0,
+    mastering.compressorEnabled ? 0 : 1,
+  ]);
+  const satSliders = pad64([
+    Math.round(mastering.saturationDrive),
+    100,
+    0,
+    mastering.saturationEnabled ? 0 : 1,
+  ]);
+  const limSliders = pad64([
+    0,
+    mastering.limiterCeilingDb.toFixed(1),
+    80,
+    mastering.limiterEnabled ? 0 : 1,
+  ]);
+
+  return `// REAPER FX Chain generated by BravoUA
+// Requires folder "BravoUA/" inside REAPER/Effects/
 REQUIRED_CHANNELS 2
-<JS "VokalTune_AutoTune.jsfx" "VokalTune Auto-Tune"
-  ${sliders} - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+<JS "BravoUA/VokalTune_AutoTune.jsfx" "BravoUA - VokalTune Auto-Tune"
+  ${tunerSliders}
 >
-${
-  mastering.deEsserEnabled
-    ? `<JS "liteon/deesser" "De-Esser (${mastering.deEsserFreqHz} Hz)"
-  ${mastering.deEsserThresholdDb.toFixed(1)} ${mastering.deEsserFreqHz.toFixed(0)} 0.0 0.0
->`
-    : '// De-Esser bypassed'
-}
-${
-  mastering.eqEnabled
-    ? `<VST "VST: ReaEQ (Cockos)" reaeq.dll 0 "" 1919247729 ""
-  // LowCut=${mastering.eqLowCutHz}Hz Presence=${mastering.eqPresenceDb}dB Air=${mastering.eqAirDb}dB
->`
-    : '// ReaEQ bypassed'
-}
-${
-  mastering.compressorEnabled
-    ? `<VST "VST: ReaComp (Cockos)" reacomp.dll 0 "" 1919247213 ""
-  // Threshold=${mastering.compThresholdDb}dB Ratio=${mastering.compRatio}:1 Attack=${mastering.compAttackMs}ms Release=${mastering.compReleaseMs}ms
->`
-    : '// ReaComp bypassed'
-}
-${
-  mastering.limiterEnabled
-    ? `<JS "loser/masterLimiter" "Master Limiter (${mastering.limiterCeilingDb.toFixed(1)} dB)"
-  0.0 ${mastering.limiterCeilingDb.toFixed(2)} 100.0
->`
-    : '// Master Limiter bypassed'
-}
+<JS "BravoUA/BravoUA_DeEsser.jsfx" "BravoUA - De-Esser"
+  ${deEsserSliders}
+>
+<JS "BravoUA/BravoUA_VocalEQ.jsfx" "BravoUA - Vocal EQ"
+  ${eqSliders}
+>
+<JS "BravoUA/BravoUA_VocalComp.jsfx" "BravoUA - Vocal Compressor"
+  ${compSliders}
+>
+<JS "BravoUA/BravoUA_WarmSat.jsfx" "BravoUA - Warm Saturator"
+  ${satSliders}
+>
+<JS "BravoUA/BravoUA_MasterLimiter.jsfx" "BravoUA - Master Limiter"
+  ${limSliders}
+>
 `;
 }
 
 /**
- * Generates a ReaScript (.lua) that inserts VokalTune JSFX onto the selected vocal track
- * (with automatic record arm & monitoring) and sets its live sliders.
+ * Generates a ReaScript (.lua) that inserts BravoUA - VokalTune JSFX
+ * onto the selected vocal track (with automatic record arm & monitoring).
  */
 export function generateReaperLuaScript(tuner: TunerSettings): string {
   const rootName = NOTE_NAMES_SHARP[tuner.rootNote] ?? 'C';
@@ -1377,13 +1429,13 @@ export function generateReaperLuaScript(tuner: TunerSettings): string {
   const transMs = Math.max(0.1, Math.min(800, Number(Math.max(0.1, tuner.noteTransitionMs ?? speedMs).toFixed(1))));
   const vibDisp = Math.max(0, Math.min(200, Math.round(100 + (tuner.vibratoControlPercent ?? 0))));
 
-  return `-- VokalTune Studio -> REAPER Auto-Setup Script (.lua)
--- 1. Place VokalTune_AutoTune.jsfx in REAPER/Effects/
+  return `-- BravoUA -> REAPER Auto-Setup Script (.lua)
+-- 1. Place the "BravoUA" folder in REAPER/Effects/
 -- 2. In REAPER: Actions -> Show action list -> New action -> Load ReaScript...
 
 local track = reaper.GetSelectedTrack(0, 0)
 if not track then
-  reaper.ShowMessageBox("Виберіть вокальну доріжку у REAPER перед запуском скрипта.", "VokalTune Studio", 0)
+  reaper.ShowMessageBox("Виберіть вокальну доріжку у REAPER перед запуском скрипта.", "BravoUA", 0)
   return
 end
 
@@ -1392,9 +1444,12 @@ reaper.Undo_BeginBlock()
 reaper.SetMediaTrackInfo_Value(track, "I_RECARM", 1)
 reaper.SetMediaTrackInfo_Value(track, "I_RECMON", 1)
 
-local fxIndex = reaper.TrackFX_AddByName(track, "VokalTune_AutoTune.jsfx", false, -1)
+local fxIndex = reaper.TrackFX_AddByName(track, "BravoUA/VokalTune_AutoTune.jsfx", false, -1)
 if fxIndex < 0 then
-  fxIndex = reaper.TrackFX_AddByName(track, "JS: VokalTune Auto-Tune", false, -1)
+  fxIndex = reaper.TrackFX_AddByName(track, "JS: BravoUA - VokalTune Auto-Tune", false, -1)
+end
+if fxIndex < 0 then
+  fxIndex = reaper.TrackFX_AddByName(track, "VokalTune_AutoTune.jsfx", false, -1)
 end
 
 if fxIndex >= 0 then
@@ -1404,9 +1459,14 @@ if fxIndex >= 0 then
   reaper.TrackFX_SetParam(track, fxIndex, 3, ${Math.round(tuner.humanizePercent)}) -- Humanize %
   reaper.TrackFX_SetParam(track, fxIndex, 4, ${Math.round(tuner.flexTunePercent)}) -- Flex-Tune %
   reaper.TrackFX_SetParam(track, fxIndex, 5, ${vibDisp}) -- Vibrato % (100=Natural)
+  reaper.TrackFX_SetParam(track, fxIndex, 6, ${tuner.vibratoRateHz.toFixed(1)}) -- Vibrato Rate (Hz)
   reaper.TrackFX_SetParam(track, fxIndex, 7, ${Math.round(tuner.transposeSemitones ?? 0)}) -- Transpose st
   reaper.TrackFX_SetParam(track, fxIndex, 8, ${Math.round(tuner.dryWetMix)}) -- Mix %
   reaper.TrackFX_SetParam(track, fxIndex, 9, ${Math.round(tuner.inputGateDb)}) -- Gate dB
+  reaper.TrackFX_SetParam(track, fxIndex, 10, ${getInputTypeIndex(tuner.inputType)}) -- Vocal Range
+  reaper.TrackFX_SetParam(track, fxIndex, 11, ${Math.max(415, Math.min(465, Number((tuner.referencePitchHz ?? 440).toFixed(1))))}) -- Reference A4 (Hz)
+  reaper.TrackFX_SetParam(track, fxIndex, 12, ${tuner.outputGainDb.toFixed(1)}) -- Output Gain (dB)
+  reaper.TrackFX_SetParam(track, fxIndex, 13, ${tuner.bypass ? 1 : 0}) -- Bypass
   reaper.TrackFX_SetParam(track, fxIndex, 14, ${Math.round(tuner.sibilantGuard ?? 85)}) -- Sibilant Guard %
   reaper.TrackFX_SetParam(track, fxIndex, 15, ${tuner.correctionEnabled !== false ? 1 : 0}) -- Correction ON
   reaper.TrackFX_SetParam(track, fxIndex, 16, ${Math.max(1, Math.min(100, Math.round(tuner.correctionPercent ?? 100)))}) -- Correction %
@@ -1419,12 +1479,12 @@ if fxIndex >= 0 then
   reaper.TrackFX_Show(track, fxIndex, 3) -- Open floating plugin UI
 else
   reaper.ShowMessageBox(
-    "Файл VokalTune_AutoTune.jsfx ще не знайдено у теці Effects.\\nСкопіюйте його в Options -> Show REAPER resource path -> Effects, потім натисніть F5 у вікні FX.",
-    "VokalTune Studio",
+    "Папку BravoUA ще не знайдено у теці Effects.\\nСкопіюйте її в Options -> Show REAPER resource path -> Effects\\BravoUA, потім натисніть F5 у вікні FX.",
+    "BravoUA",
     0
   )
 end
 
-reaper.Undo_EndBlock("Add VokalTune Auto-Tune (${rootName})", -1)
+reaper.Undo_EndBlock("Add BravoUA - VokalTune (${rootName})", -1)
 `;
 }

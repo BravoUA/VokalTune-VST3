@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 chcp 65001 >nul
 
 echo ==================================================
-echo   VokalTune VST3 / ARA2 - Windows Build Script
+echo   BravoUA - VokalTune VST3 / ARA2 (Windows)
 echo ==================================================
 echo.
 
@@ -52,7 +52,7 @@ if exist "build\Release\vokaltune_dsp_test.exe" (
 )
 
 set "SRC_VST3=build\VokalTune_artefacts\Release\VST3\VokalTune.vst3"
-set "DST_DIR=%LOCALAPPDATA%\Programs\Common\VST3"
+set "DST_DIR=%LOCALAPPDATA%\Programs\Common\VST3\BravoUA"
 set "DST_VST3=%DST_DIR%\VokalTune.vst3"
 
 if not exist "%SRC_VST3%" (
@@ -71,7 +71,7 @@ echo.
 echo ==================================================
 echo   DONE! Installed: %DST_VST3%
 echo   Open REAPER -^> Options -^> Preferences -^> Plug-ins -^> VST -^> Re-scan.
-echo   Add "VST3: VokalTune" on a vocal item or track ^(ARA2 activates automatically^).
-echo   ^(Optional system-wide path: C:\Program Files\Common Files\VST3\^)
+echo   In FX Browser open: Developers -^> BravoUA.
+echo   ^(Optional system-wide path: C:\Program Files\Common Files\VST3\BravoUA\^)
 echo ==================================================
 pause

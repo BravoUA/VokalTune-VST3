@@ -56,10 +56,10 @@ endif()
 
 juce_add_plugin(VokalTune
     VERSION                    2.5.0
-    COMPANY_NAME               "VokalTune"
-    COMPANY_WEBSITE            "https://vokaltune.studio"
-    BUNDLE_ID                  "studio.vokaltune.autotune"
-    PLUGIN_MANUFACTURER_CODE   VkTn
+    COMPANY_NAME               "BravoUA"
+    COMPANY_WEBSITE            "https://bravoua.com"
+    BUNDLE_ID                  "com.bravoua.vokaltune"
+    PLUGIN_MANUFACTURER_CODE   BrUA
     PLUGIN_CODE                Vkt1
     PRODUCT_NAME               "VokalTune"
     FORMATS                    ${_vokaltune_formats}

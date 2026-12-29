@@ -6,11 +6,18 @@ import { deflateRawSync } from 'node:zlib';
 import type {
   CloudReleaseNote,
   CloudStatusResponse,
+  MasteringChainSettings,
   ScaleId,
   TunerSettings,
   VocalInputType,
   VocalPreset,
 } from './src/types/studio.ts';
+import {
+  generateReaperFxChain,
+  generateReaperJsfxPlugin,
+  generateReaperLuaScript,
+} from './src/audio/midiExport.ts';
+import { buildBravoUaJsfxSuiteFiles } from './src/audio/bravouaJsfxSuite.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -133,7 +140,7 @@ const presetsStore: VocalPreset[] = [
   {
     id: 'preset-hard-trap',
     name: 'Жорсткий Автотюн (0 мс)',
-    author: 'VokalTune Factory',
+    author: 'BravoUA',
     category: 'Треп / Хіп-Хоп',
     updatedAt: '2026-11-02',
     tuner: {
@@ -158,7 +165,7 @@ const presetsStore: VocalPreset[] = [
   {
     id: 'preset-acoustic-ballad',
     name: 'Природна Балада (+Форманта)',
-    author: 'VokalTune Factory',
+    author: 'BravoUA',
     category: 'Акустика / Інді',
     updatedAt: '2026-10-25',
     tuner: {
@@ -384,7 +391,14 @@ function generateDefaultPresetHeader(raw?: Partial<TunerSettings>): string {
     }
   }
 
-  const retuneSpeedMs = clampFinite(raw?.retuneSpeedMs, 0, 400, 18);
+  const retuneSpeedMs = clampFinite(raw?.retuneSpeedMs, 0.1, 800, 18);
+  const correctionEnabled = raw?.correctionEnabled !== false;
+  const correctionPercent = clampFinite(raw?.correctionPercent, 1, 100, 100);
+  const noteTransitionMs = clampFinite(raw?.noteTransitionMs, 0.1, 800, 40);
+  const toleranceCents = clampFinite(raw?.toleranceCents, 0, 100, 0);
+  const toleranceTimeMs = clampFinite(raw?.toleranceTimeMs, 0, 500, 0);
+  const linkSpeedTransition = raw?.linkSpeedTransition === true;
+  const vibratoEnabled = raw?.vibratoEnabled !== false;
   const humanizePercent = clampFinite(raw?.humanizePercent, 0, 100, 25);
   const flexTunePercent = clampFinite(raw?.flexTunePercent, 0, 100, 30);
   const formantPreserve = raw?.formantPreserve !== false;
@@ -397,6 +411,13 @@ function generateDefaultPresetHeader(raw?: Partial<TunerSettings>): string {
   const vibratoOnsetMs = clampFinite(raw?.vibratoOnsetMs, 0, 600, 180);
   const transposeSemitones = clampFinite(raw?.transposeSemitones, -12, 12, 0);
   const referencePitchHz = clampFinite(raw?.referencePitchHz, 415, 465, 440);
+  const sibilantGuardPercent = clampFinite(raw?.sibilantGuard, 0, 100, 85);
+  const midiTargetEnabled = raw?.midiTargetEnabled === true;
+  const harmonyEnabled = raw?.harmonyEnabled === true;
+  const harmonyMixPercent = clampFinite(raw?.harmonyMix, 0, 100, 35);
+  const harmonyDegree1 = clampInt(raw?.harmonyVoices?.[0]?.degree, -7, 7, 2);
+  const harmonyDegree2 = clampInt(raw?.harmonyVoices?.[1]?.degree, -7, 7, -2);
+  const qualityModeHq = raw?.qualityMode === 'high_quality';
   const maskHex = `0x${noteMask.toString(16).toUpperCase().padStart(4, '0')}`;
 
   return `#pragma once
@@ -411,6 +432,13 @@ constexpr int kRootNote = ${rootNote};            // 0 = C ... 9 = A ... 11 = B
 constexpr int kScaleIndex = ${scaleIndex};          // 0 = Chromatic ... 8 = Major Pentatonic
 constexpr uint16_t kNoteMask = ${maskHex};
 constexpr float kRetuneSpeedMs = ${formatCppFloat(retuneSpeedMs)};
+constexpr bool kCorrectionEnabled = ${correctionEnabled ? 'true' : 'false'};
+constexpr float kCorrectionPercent = ${formatCppFloat(correctionPercent)};
+constexpr float kNoteTransitionMs = ${formatCppFloat(noteTransitionMs)};
+constexpr float kToleranceCents = ${formatCppFloat(toleranceCents)};
+constexpr float kToleranceTimeMs = ${formatCppFloat(toleranceTimeMs)};
+constexpr bool kLinkSpeedTransition = ${linkSpeedTransition ? 'true' : 'false'};
+constexpr bool kVibratoEnabled = ${vibratoEnabled ? 'true' : 'false'};
 constexpr float kHumanizePercent = ${formatCppFloat(humanizePercent)};
 constexpr float kFlexTunePercent = ${formatCppFloat(flexTunePercent)};
 constexpr bool kFormantPreserve = ${formantPreserve ? 'true' : 'false'};
@@ -423,6 +451,13 @@ constexpr float kVibratoRateHz = ${formatCppFloat(vibratoRateHz)};
 constexpr float kVibratoOnsetMs = ${formatCppFloat(vibratoOnsetMs)};
 constexpr float kTransposeSemitones = ${formatCppFloat(transposeSemitones)};
 constexpr float kReferencePitchHz = ${formatCppFloat(referencePitchHz)};
+constexpr float kSibilantGuardPercent = ${formatCppFloat(sibilantGuardPercent)};
+constexpr bool kMidiTargetEnabled = ${midiTargetEnabled ? 'true' : 'false'};
+constexpr bool kHarmonyEnabled = ${harmonyEnabled ? 'true' : 'false'};
+constexpr float kHarmonyMixPercent = ${formatCppFloat(harmonyMixPercent)};
+constexpr int kHarmonyDegree1 = ${harmonyDegree1};
+constexpr int kHarmonyDegree2 = ${harmonyDegree2};
+constexpr bool kQualityModeHq = ${qualityModeHq ? 'true' : 'false'};
 
 } // namespace vokaltune::defaults
 `;
@@ -544,7 +579,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="VokalTune_VST3_ARA2_Project.zip"'
+        'attachment; filename="BravoUA_VokalTune_VST3_ARA2_Project.zip"'
       );
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Length', String(zipBuffer.length));
@@ -552,6 +587,45 @@ async function startServer() {
     } catch (err) {
       console.error('Failed to build VST3/ARA2 ZIP archive:', err);
       res.status(500).json({ error: 'Не вдалося сформувати ZIP-архів проєкту VST3/ARA2.' });
+    }
+  });
+
+  app.post('/api/export/bravoua-suite-zip', (req, res) => {
+    try {
+      const body = req.body as
+        | { tuner?: Partial<TunerSettings>; mastering?: Partial<MasteringChainSettings> }
+        | undefined;
+      const mergedTuner: TunerSettings = {
+        ...defaultTuner,
+        ...(body?.tuner ?? {}),
+      } as TunerSettings;
+      const mergedMastering: MasteringChainSettings = {
+        ...defaultMastering,
+        ...(body?.mastering ?? {}),
+      };
+      const suiteFiles = buildBravoUaJsfxSuiteFiles(
+        mergedTuner,
+        mergedMastering,
+        generateReaperJsfxPlugin,
+        generateReaperFxChain,
+        generateReaperLuaScript
+      );
+      const entries: ZipEntry[] = suiteFiles.map((f) => ({
+        name: f.path,
+        data: Buffer.from(f.content, 'utf8'),
+      }));
+      const zipBuffer = buildZipArchive(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="BravoUA_REAPER_Suite.zip"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.status(200).send(zipBuffer);
+    } catch (err) {
+      console.error('Failed to build BravoUA suite ZIP:', err);
+      res.status(500).json({ error: 'Не вдалося сформувати архів BravoUA.' });
     }
   });
 
