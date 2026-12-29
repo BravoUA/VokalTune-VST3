@@ -57,12 +57,14 @@ function sharedGfxHelpers(): string {
   hit;
 );
 
-function bu_draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr, active_col) local(norm, ang, px, py, clicked, tw, th, a0, a1, si, aa, x1, y1, x2, y2, now_t) (
-  norm = vmax > vmin ? max(0.0, min(1.0, (val - vmin) / (vmax - vmin))) : 0.0;
+function bu_draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr, active_col) local(norm, ang, px, py, clicked, hovering, tw, th, a0, a1, si, aa, x1, y1, x2, y2, now_t, ret, sens, wstep) (
+  ret = val;
+  norm = 0.0;
+  vmax > vmin ? ( norm = max(0.0, min(1.0, (val - vmin) / (vmax - vmin))); );
   si = 0;
-  while (si <= 24) (
+  loop(25,
     aa = (-135.0 + (si / 24.0) * 270.0 - 90.0) * $pi / 180.0;
-    si / 24.0 <= norm && active_col ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.24, 0.27, 0.26, 1);
+    (si / 24.0 <= norm && active_col) ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.24, 0.27, 0.26, 1);
     x1 = cx + cos(aa) * (rad + 3);
     y1 = cy + sin(aa) * (rad + 3);
     x2 = cx + cos(aa) * (rad + 6);
@@ -72,7 +74,7 @@ function bu_draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, vals
   );
   gfx_set(0.15, 0.17, 0.165, 1);
   gfx_circle(cx, cy, rad, 1, 1);
-  gfx_set(drag_id == id ? 0.52 : 0.30, drag_id == id ? 0.66 : 0.34, drag_id == id ? 0.61 : 0.32, 1);
+  drag_id == id ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.30, 0.34, 0.32, 1);
   gfx_circle(cx, cy, rad, 0, 1);
   ang = (-135.0 + norm * 270.0 - 90.0) * $pi / 180.0;
   px = cx + cos(ang) * (rad - 4);
@@ -80,11 +82,13 @@ function bu_draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, vals
   active_col ? gfx_set(0.92, 0.93, 0.91, 1) : gfx_set(0.45, 0.49, 0.47, 1);
   gfx_line(cx + cos(ang) * (rad * 0.32), cy + sin(ang) * (rad * 0.32), px, py, 1);
 
-  gfx_setfont(2, "Arial", 10, 'b');
-  gfx_set(0.68, 0.72, 0.70, 1);
-  gfx_measurestr(lbl, tw, th);
-  gfx_x = cx - tw * 0.5; gfx_y = cy - rad - 20;
-  gfx_drawstr(lbl);
+  strlen(lbl) > 0 ? (
+    gfx_setfont(2, "Arial", 10, 'b');
+    gfx_set(0.68, 0.72, 0.70, 1);
+    gfx_measurestr(lbl, tw, th);
+    gfx_x = cx - tw * 0.5; gfx_y = cy - rad - 20;
+    gfx_drawstr(lbl);
+  );
 
   gfx_setfont(2, "Arial", 11);
   active_col ? gfx_set(0.62, 0.75, 0.69, 1) : gfx_set(0.50, 0.54, 0.52, 1);
@@ -92,26 +96,45 @@ function bu_draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, vals
   gfx_x = cx - tw * 0.5; gfx_y = cy + rad + 8;
   gfx_drawstr(valstr);
 
+  hovering = (mouse_x >= cx - rad - 10) && (mouse_x <= cx + rad + 10) && (mouse_y >= cy - rad - 8) && (mouse_y <= cy + rad + 24);
   clicked = (mouse_cap & 1) && !(last_mouse_cap & 1);
-  clicked && mouse_x >= cx - rad - 6 && mouse_x <= cx + rad + 6 && mouse_y >= cy - rad - 6 && mouse_y <= cy + rad + 6 ? (
+
+  (clicked && hovering) ? (
     now_t = time_precise();
     (last_click_id == id && (now_t - last_click_time) < 0.32) ? (
       last_click_id = -1;
       drag_id = 0;
-      def_v;
+      ret = def_v;
     ) : (
       last_click_id = id;
       last_click_time = now_t;
       drag_id = id;
       drag_start_y = mouse_y;
       drag_start_val = val;
-      val;
     );
-  ) : (drag_id == id && (mouse_cap & 1)) ? (
-    a0 = (drag_start_y - mouse_y) / ((mouse_cap & 8) ? 480.0 : 145.0);
+  );
+
+  (drag_id == id && (mouse_cap & 1) && !clicked) ? (
+    sens = 145.0;
+    (mouse_cap & 8) ? ( sens = 480.0; );
+    a0 = (drag_start_y - mouse_y) / sens;
     a1 = max(vmin, min(vmax, drag_start_val + a0 * (vmax - vmin)));
-    step_v > 0 ? floor(a1 / step_v + 0.5) * step_v : a1;
-  ) : val;
+    step_v > 0 ? ( a1 = floor(a1 / step_v + 0.5) * step_v; );
+    ret = max(vmin, min(vmax, a1));
+  );
+
+  (hovering && mouse_wheel != 0 && drag_id == 0) ? (
+    wstep = (vmax - vmin) * 0.025;
+    (step_v > 0 && wstep < step_v) ? ( wstep = step_v; );
+    (mouse_cap & 8) ? ( wstep = (step_v > 0 ? step_v : wstep * 0.25); );
+    a1 = val + (mouse_wheel > 0 ? wstep : -wstep);
+    a1 = max(vmin, min(vmax, a1));
+    step_v > 0 ? ( a1 = floor(a1 / step_v + 0.5) * step_v; );
+    ret = max(vmin, min(vmax, a1));
+    mouse_wheel = 0;
+  );
+
+  ret;
 );`;
 }
 
@@ -124,7 +147,7 @@ export function generateBravoUaDeEsserJsfx(m: MasteringChainSettings): string {
 tags:vocal deesser dynamics sibilance bravoua
 author:${BRAVOUA_VENDOR}
 
-// BravoUA Suite — Split-Band Vocal De-Esser
+// BravoUA Suite - Split-Band Vocal De-Esser
 // Place inside: REAPER/Effects/${BRAVOUA_FOLDER}/
 
 slider1:${freq}<3500,10000,50>Frequency (Hz)
@@ -138,6 +161,7 @@ out_pin:left output
 out_pin:right output
 
 @init
+ext_nodenorm = 1;
 drag_id = 0; last_mouse_cap = 0; last_click_id = -1; last_click_time = 0;
 env = 0; gr_db = 0; gr_disp = 0;
 z1_l = 0; z2_l = 0; z1_r = 0; z2_r = 0;
@@ -181,34 +205,34 @@ slider4 > 0.5 ? (
   hp_l = b0 * in_l + z1_l; z1_l = b1 * in_l - a1 * hp_l + z2_l; z2_l = b2 * in_l - a2 * hp_l;
   hp_r = b0 * in_r + z1_r; z1_r = b1 * in_r - a1 * hp_r + z2_r; z2_r = b2 * in_r - a2 * hp_r;
   det = max(abs(hp_l), abs(hp_r));
-  c_env = det > env ? atk_c : rel_c;
+  c_env = (det > env ? atk_c : rel_c);
   env += (det - env) * c_env;
   env_db = 20.0 * log10(max(0.00001, env));
   over = max(0.0, env_db - thresh_db);
   gr_db = min(max_red, over * 0.85);
-  gr_lin = 10.0 ^ (-gr_db / 20.0);
+  gr_lin = pow(10.0, -gr_db / 20.0);
   gr_disp = max(gr_db, gr_disp * 0.9992);
   spl0 = (in_l - hp_l) + hp_l * gr_lin;
   spl1 = (in_r - hp_r) + hp_r * gr_lin;
 );
 
 @gfx 460 190
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? ( drag_id = 0; sliderchange(-1); );
 bu_draw_header("DE-ESSER", slider4 > 0.5) ? (
-  slider4 = slider4 > 0.5 ? 0 : 1; slider_automate(slider4); sync_de();
+  slider4 = (slider4 > 0.5 ? 0 : 1); slider_automate(slider4); sliderchange(slider4); sliderchange(-1); sync_de();
 );
 
 sprintf(#s1, "%d Hz", floor(slider1 + 0.5));
 nv = bu_draw_knob(1, 80, 112, 26, slider1, 3500, 10000, 6500, 50, "FREQ", #s1, slider4 < 0.5);
-abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sync_de(); );
+abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sliderchange(slider1); sync_de(); );
 
 sprintf(#s2, "%.1f dB", slider2);
 nv = bu_draw_knob(2, 185, 112, 26, slider2, -48, -6, -24, 0.5, "THRESH", #s2, slider4 < 0.5);
-abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sync_de(); );
+abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sliderchange(slider2); sync_de(); );
 
 sprintf(#s3, "%.1f dB", slider3);
 nv = bu_draw_knob(3, 290, 112, 26, slider3, 1, 14, 6, 0.5, "RANGE", #s3, slider4 < 0.5);
-abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sync_de(); );
+abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sliderchange(slider3); sync_de(); );
 
 // GR Meter
 gx = 365; gy = 72; gw = 64; gh = 86;
@@ -238,7 +262,7 @@ export function generateBravoUaVocalEqJsfx(m: MasteringChainSettings): string {
 tags:eq vocal mastering bravoua
 author:${BRAVOUA_VENDOR}
 
-// BravoUA Suite — 3-Band Vocal EQ (Low Cut, Presence, Air)
+// BravoUA Suite - 3-Band Vocal EQ (Low Cut, Presence, Air)
 // Place inside: REAPER/Effects/${BRAVOUA_FOLDER}/
 
 slider1:${lowCut}<20,300,1>Low Cut (Hz)
@@ -252,6 +276,7 @@ out_pin:left output
 out_pin:right output
 
 @init
+ext_nodenorm = 1;
 drag_id = 0; last_mouse_cap = 0; last_click_id = -1; last_click_time = 0;
 hz1_l = 0; hz2_l = 0; hz1_r = 0; hz2_r = 0;
 pz1_l = 0; pz2_l = 0; pz1_r = 0; pz2_r = 0;
@@ -265,14 +290,14 @@ function sync_eq() local(w0, cw, al, ia0, A, sa) (
   ha1 = -2.0 * cw * ia0; ha2 = (1.0 - al) * ia0;
 
   // Presence peaking bell at 3.2 kHz (Q=1.2)
-  A = 10.0 ^ (slider2 / 40.0);
+  A = pow(10.0, slider2 / 40.0);
   w0 = 2.0 * $pi * min(srate * 0.42, 3200.0) / srate;
   cw = cos(w0); al = sin(w0) / (2.0 * 1.2); ia0 = 1.0 / (1.0 + al / A);
   pb0 = (1.0 + al * A) * ia0; pb1 = -2.0 * cw * ia0; pb2 = (1.0 - al * A) * ia0;
   pa1 = -2.0 * cw * ia0; pa2 = (1.0 - al / A) * ia0;
 
   // Air high shelf at 10 kHz
-  A = 10.0 ^ (slider3 / 40.0);
+  A = pow(10.0, slider3 / 40.0);
   w0 = 2.0 * $pi * min(srate * 0.44, 10000.0) / srate;
   cw = cos(w0); al = sin(w0) * 0.5 * sqrt((A + 1.0 / A) * 0.5 + 2.0);
   sa = 2.0 * sqrt(A) * al;
@@ -310,22 +335,22 @@ slider4 > 0.5 ? (
 );
 
 @gfx 460 190
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? ( drag_id = 0; sliderchange(-1); );
 bu_draw_header("VOCAL EQ", slider4 > 0.5) ? (
-  slider4 = slider4 > 0.5 ? 0 : 1; slider_automate(slider4); sync_eq();
+  slider4 = (slider4 > 0.5 ? 0 : 1); slider_automate(slider4); sliderchange(slider4); sliderchange(-1); sync_eq();
 );
 
 sprintf(#e1, "%d Hz", floor(slider1 + 0.5));
 nv = bu_draw_knob(1, 95, 114, 28, slider1, 20, 300, 85, 1, "LOW CUT", #e1, slider4 < 0.5);
-abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sync_eq(); );
+abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sliderchange(slider1); sync_eq(); );
 
 sprintf(#e2, "%+.1f dB", slider2);
 nv = bu_draw_knob(2, 230, 114, 28, slider2, -12, 12, 2.2, 0.1, "PRESENCE", #e2, slider4 < 0.5);
-abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sync_eq(); );
+abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sliderchange(slider2); sync_eq(); );
 
 sprintf(#e3, "%+.1f dB", slider3);
 nv = bu_draw_knob(3, 365, 114, 28, slider3, -12, 12, 3.0, 0.1, "AIR", #e3, slider4 < 0.5);
-abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sync_eq(); );
+abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sliderchange(slider3); sync_eq(); );
 
 last_mouse_cap = mouse_cap;
 `;
@@ -342,7 +367,7 @@ export function generateBravoUaVocalCompJsfx(m: MasteringChainSettings): string 
 tags:compressor vocal dynamics bravoua
 author:${BRAVOUA_VENDOR}
 
-// BravoUA Suite — Smooth Optical/VCA Vocal Compressor
+// BravoUA Suite - Smooth Optical/VCA Vocal Compressor
 // Place inside: REAPER/Effects/${BRAVOUA_FOLDER}/
 
 slider1:${thresh}<-48,0,0.5>Threshold (dB)
@@ -358,6 +383,7 @@ out_pin:left output
 out_pin:right output
 
 @init
+ext_nodenorm = 1;
 drag_id = 0; last_mouse_cap = 0; last_click_id = -1; last_click_time = 0;
 env = 0; gr_disp = 0;
 
@@ -366,7 +392,7 @@ function sync_cmp() (
   ratio = max(1.0, slider2);
   atk_c = 1.0 - exp(-1.0 / (srate * max(0.001, slider3 * 0.001)));
   rel_c = 1.0 - exp(-1.0 / (srate * max(0.015, slider4 * 0.001)));
-  makeup_lin = 10.0 ^ (slider5 / 20.0);
+  makeup_lin = pow(10.0, slider5 / 20.0);
 );
 
 ${sharedGfxHelpers()}
@@ -381,42 +407,42 @@ slider6 > 0.5 ? (
   spl0 = in_l; spl1 = in_r; gr_disp *= 0.995;
 ) : (
   det = max(abs(in_l), abs(in_r));
-  c_e = det > env ? atk_c : rel_c;
+  c_e = (det > env ? atk_c : rel_c);
   env += (det - env) * c_e;
   env_db = 20.0 * log10(max(0.00001, env));
   over = max(0.0, env_db - thresh_db);
   gr_db = over * (1.0 - 1.0 / ratio);
-  g = (10.0 ^ (-gr_db / 20.0)) * makeup_lin;
+  g = pow(10.0, -gr_db / 20.0) * makeup_lin;
   gr_disp = max(gr_db, gr_disp * 0.9992);
   spl0 = in_l * g;
   spl1 = in_r * g;
 );
 
 @gfx 560 195
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? ( drag_id = 0; sliderchange(-1); );
 bu_draw_header("VOCAL COMP", slider6 > 0.5) ? (
-  slider6 = slider6 > 0.5 ? 0 : 1; slider_automate(slider6); sync_cmp();
+  slider6 = (slider6 > 0.5 ? 0 : 1); slider_automate(slider6); sliderchange(slider6); sliderchange(-1); sync_cmp();
 );
 
 sprintf(#c1, "%.1f dB", slider1);
 nv = bu_draw_knob(1, 66, 114, 24, slider1, -48, 0, -18, 0.5, "THRESH", #c1, slider6 < 0.5);
-abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sync_cmp(); );
+abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sliderchange(slider1); sync_cmp(); );
 
 sprintf(#c2, "%.1f:1", slider2);
 nv = bu_draw_knob(2, 152, 114, 24, slider2, 1, 16, 4, 0.5, "RATIO", #c2, slider6 < 0.5);
-abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sync_cmp(); );
+abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sliderchange(slider2); sync_cmp(); );
 
 sprintf(#c3, "%d ms", floor(slider3 + 0.5));
 nv = bu_draw_knob(3, 238, 114, 24, slider3, 1, 100, 8, 1, "ATTACK", #c3, slider6 < 0.5);
-abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sync_cmp(); );
+abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sliderchange(slider3); sync_cmp(); );
 
 sprintf(#c4, "%d ms", floor(slider4 + 0.5));
 nv = bu_draw_knob(4, 324, 114, 24, slider4, 15, 500, 85, 5, "RELEASE", #c4, slider6 < 0.5);
-abs(nv - slider4) > 0.01 ? ( slider4 = nv; slider_automate(slider4); sync_cmp(); );
+abs(nv - slider4) > 0.01 ? ( slider4 = nv; slider_automate(slider4); sliderchange(slider4); sync_cmp(); );
 
 sprintf(#c5, "%+.1f dB", slider5);
 nv = bu_draw_knob(5, 410, 114, 24, slider5, -6, 18, 0, 0.5, "MAKEUP", #c5, slider6 < 0.5);
-abs(nv - slider5) > 0.01 ? ( slider5 = nv; slider_automate(slider5); sync_cmp(); );
+abs(nv - slider5) > 0.01 ? ( slider5 = nv; slider_automate(slider5); sliderchange(slider5); sync_cmp(); );
 
 // GR Meter
 gx = 478; gy = 74; gw = 56; gh = 86;
@@ -444,7 +470,7 @@ export function generateBravoUaWarmSatJsfx(m: MasteringChainSettings): string {
 tags:saturation tape tube vocal bravoua
 author:${BRAVOUA_VENDOR}
 
-// BravoUA Suite — Analog Tape/Tube Harmonic Saturator
+// BravoUA Suite - Analog Tape/Tube Harmonic Saturator
 // Place inside: REAPER/Effects/${BRAVOUA_FOLDER}/
 
 slider1:${drive}<0,100,1>Drive (%)
@@ -458,6 +484,7 @@ out_pin:left output
 out_pin:right output
 
 @init
+ext_nodenorm = 1;
 drag_id = 0; last_mouse_cap = 0; last_click_id = -1; last_click_time = 0;
 
 function sat_shape(x, k) local(y) (
@@ -469,7 +496,7 @@ function sat_shape(x, k) local(y) (
 function sync_sat() (
   drive_k = 1.0 + (slider1 * 0.01) * 5.0;
   wet = slider2 * 0.01;
-  out_g = 10.0 ^ (slider3 / 20.0);
+  out_g = pow(10.0, slider3 / 20.0);
 );
 
 ${sharedGfxHelpers()}
@@ -490,22 +517,22 @@ slider4 > 0.5 ? (
 );
 
 @gfx 460 190
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? ( drag_id = 0; sliderchange(-1); );
 bu_draw_header("WARM SATURATOR", slider4 > 0.5) ? (
-  slider4 = slider4 > 0.5 ? 0 : 1; slider_automate(slider4); sync_sat();
+  slider4 = (slider4 > 0.5 ? 0 : 1); slider_automate(slider4); sliderchange(slider4); sliderchange(-1); sync_sat();
 );
 
 sprintf(#w1, "%d%%", floor(slider1 + 0.5));
 nv = bu_draw_knob(1, 95, 114, 28, slider1, 0, 100, 18, 1, "DRIVE", #w1, slider4 < 0.5);
-abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sync_sat(); );
+abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sliderchange(slider1); sync_sat(); );
 
 sprintf(#w2, "%d%%", floor(slider2 + 0.5));
 nv = bu_draw_knob(2, 230, 114, 28, slider2, 0, 100, 100, 1, "MIX", #w2, slider4 < 0.5);
-abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sync_sat(); );
+abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sliderchange(slider2); sync_sat(); );
 
 sprintf(#w3, "%+.1f dB", slider3);
 nv = bu_draw_knob(3, 365, 114, 28, slider3, -12, 12, 0, 0.5, "OUTPUT", #w3, slider4 < 0.5);
-abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sync_sat(); );
+abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sliderchange(slider3); sync_sat(); );
 
 last_mouse_cap = mouse_cap;
 `;
@@ -519,7 +546,7 @@ export function generateBravoUaMasterLimiterJsfx(m: MasteringChainSettings): str
 tags:limiter mastering loudness bravoua
 author:${BRAVOUA_VENDOR}
 
-// BravoUA Suite — Peak Vocal/Master Limiter
+// BravoUA Suite - Peak Vocal/Master Limiter
 // Place inside: REAPER/Effects/${BRAVOUA_FOLDER}/
 
 slider1:0<-6,18,0.5>Input Gain (dB)
@@ -533,12 +560,13 @@ out_pin:left output
 out_pin:right output
 
 @init
+ext_nodenorm = 1;
 drag_id = 0; last_mouse_cap = 0; last_click_id = -1; last_click_time = 0;
 gain_cur = 1.0; gr_disp = 0;
 
 function sync_lim() (
-  in_lin = 10.0 ^ (slider1 / 20.0);
-  ceil_lin = 10.0 ^ (slider2 / 20.0);
+  in_lin = pow(10.0, slider1 / 20.0);
+  ceil_lin = pow(10.0, slider2 / 20.0);
   rel_c = 1.0 - exp(-1.0 / (srate * max(0.015, slider3 * 0.001)));
 );
 
@@ -555,7 +583,7 @@ slider4 > 0.5 ? (
 ) : (
   xl = in_l * in_lin; xr = in_r * in_lin;
   pk = max(abs(xl), abs(xr));
-  tgt_g = pk > ceil_lin ? (ceil_lin / max(0.00001, pk)) : 1.0;
+  tgt_g = (pk > ceil_lin ? (ceil_lin / max(0.00001, pk)) : 1.0);
   tgt_g < gain_cur ? ( gain_cur = tgt_g; ) : ( gain_cur += (tgt_g - gain_cur) * rel_c; );
   yl = xl * gain_cur; yr = xr * gain_cur;
   yl = max(-ceil_lin, min(ceil_lin, yl));
@@ -566,22 +594,22 @@ slider4 > 0.5 ? (
 );
 
 @gfx 460 190
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? ( drag_id = 0; sliderchange(-1); );
 bu_draw_header("MASTER LIMITER", slider4 > 0.5) ? (
-  slider4 = slider4 > 0.5 ? 0 : 1; slider_automate(slider4); sync_lim();
+  slider4 = (slider4 > 0.5 ? 0 : 1); slider_automate(slider4); sliderchange(slider4); sliderchange(-1); sync_lim();
 );
 
 sprintf(#l1, "%+.1f dB", slider1);
 nv = bu_draw_knob(1, 80, 112, 26, slider1, -6, 18, 0, 0.5, "GAIN", #l1, slider4 < 0.5);
-abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sync_lim(); );
+abs(nv - slider1) > 0.01 ? ( slider1 = nv; slider_automate(slider1); sliderchange(slider1); sync_lim(); );
 
 sprintf(#l2, "%.1f dB", slider2);
 nv = bu_draw_knob(2, 185, 112, 26, slider2, -12, 0, -1.0, 0.1, "CEILING", #l2, slider4 < 0.5);
-abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sync_lim(); );
+abs(nv - slider2) > 0.01 ? ( slider2 = nv; slider_automate(slider2); sliderchange(slider2); sync_lim(); );
 
 sprintf(#l3, "%d ms", floor(slider3 + 0.5));
 nv = bu_draw_knob(3, 290, 112, 26, slider3, 15, 400, 80, 5, "RELEASE", #l3, slider4 < 0.5);
-abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sync_lim(); );
+abs(nv - slider3) > 0.01 ? ( slider3 = nv; slider_automate(slider3); sliderchange(slider3); sync_lim(); );
 
 // GR Meter
 gx = 365; gy = 72; gw = 64; gh = 86;

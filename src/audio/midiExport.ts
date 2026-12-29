@@ -208,7 +208,8 @@ out_pin:left output
 out_pin:right output
 
 @init
-ext_noinit = 0;
+ext_noinit = 1;
+ext_nodenorm = 1;
 
 ring_size = srate >= 88200 ? 16384 : 8192;
 ring_mask = ring_size - 1;
@@ -351,7 +352,7 @@ function update_formant_tilt(shift_st, enabled) local(gain_db, A, w0, cw, alpha,
     abs(gain_db) < 0.08 ? (
       fmt_b0 = 1; fmt_b1 = 0; fmt_b2 = 0; fmt_a1 = 0; fmt_a2 = 0;
     ) : (
-      A = 10 ^ (gain_db / 40.0);
+      A = pow(10.0, gain_db / 40.0);
       w0 = 2.0 * $pi * 1650.0 / srate;
       cw = cos(w0);
       alpha = sin(w0) * 0.5 * sqrt((A + 1.0 / A) * 0.5 + 2.0);
@@ -368,9 +369,9 @@ function update_formant_tilt(shift_st, enabled) local(gain_db, A, w0, cw, alpha,
 
 function apply_scale_preset(r, sc) local(i) (
   i = 0;
-  while (i < 12) ( scale_mask[i] = 0; i += 1; );
+  loop(12, scale_mask[i] = 0; i += 1; );
   sc == 0 ? (
-    i = 0; while (i < 12) ( scale_mask[i] = 1; i += 1; );
+    i = 0; loop(12, scale_mask[i] = 1; i += 1; );
   ) : sc == 1 ? (
     scale_mask[(r+0)%12]=1; scale_mask[(r+2)%12]=1; scale_mask[(r+4)%12]=1;
     scale_mask[(r+5)%12]=1; scale_mask[(r+7)%12]=1; scale_mask[(r+9)%12]=1; scale_mask[(r+11)%12]=1;
@@ -428,15 +429,15 @@ function sync_params() (
   transpose_st = slider8;
   wet_mix = slider14 > 0.5 ? 0.0 : (slider9 * 0.01);
   gate_db = slider10;
-  out_lin = 10 ^ (slider13 / 20.0);
-  ref_hz = slider12;
+  out_lin = pow(10.0, slider13 / 20.0);
+  ref_hz = max(400.0, min(480.0, slider12));
   sib_guard = max(0.0, min(1.0, slider15 * 0.01));
-  corr_on = slider16 > 0.5 ? 1 : 0;
+  corr_on = (slider16 > 0.5 ? 1 : 0);
   corr_amt = max(0.01, min(1.0, slider17 * 0.01));
   tol_cents = max(0.0, min(100.0, slider19));
   tol_time_sec = max(0.0, min(0.5, slider20 * 0.001));
-  link_on = slider21 > 0.5 ? 1 : 0;
-  formant_on = slider23 > 0.5 ? 1 : 0;
+  link_on = (slider21 > 0.5 ? 1 : 0);
+  formant_on = (slider23 > 0.5 ? 1 : 0);
 
   slider11 == 1 ? (
     min_freq = 155; max_freq = 1100;
@@ -445,13 +446,15 @@ function sync_params() (
   ) : (
     min_freq = 92; max_freq = 740;
   );
+  min_freq = max(40.0, min_freq);
+  max_freq = max(min_freq + 50.0, max_freq);
   update_bp_coeffs(min_freq, max_freq);
 );
 
 function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
   any_on = 0;
   c = 0;
-  while (c < 12) ( scale_mask[c] > 0.5 ? any_on = 1; c += 1; );
+  loop(12, scale_mask[c] > 0.5 ? ( any_on = 1; ); c += 1; );
   !any_on ? (
     floor(mf + 0.5);
   ) : (
@@ -459,7 +462,7 @@ function quantize_midi(mf) local(base, c, pc, d, best, mind, any_on) (
     best = base;
     mind = 9999;
     c = base - 12;
-    while (c <= base + 12) (
+    loop(25,
       pc = ((c % 12) + 12) % 12;
       scale_mask[pc] > 0.5 ? (
         d = abs(mf - c);
@@ -517,7 +520,7 @@ function start_splice(shift_up) local(t0, xf_l, min_span, k, jump, avail, raw_ca
     cb = write_idx - floor(raw_cand + 0.5);
     best_c = -2;
     d = -srch;
-    while (d <= srch) (
+    loop(srch * 2 + 1,
       (raw_cand + d >= min_delay + 4 && raw_cand + d <= max_delay - 4) ? (
         num = 0; ea = 0; eb = 0; kk = 0;
         loop(12,
@@ -598,13 +601,15 @@ function set_range_str(rg) (
   strcpy(#rstr, "Alto/Ten");
 );
 
-function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr, active_col) local(norm, ang, px, py, clicked, tw, th, a0, a1, s_i, aa, x1, y1, x2, y2, now_t) (
-  norm = vmax > vmin ? max(0.0, min(1.0, (val - vmin) / (vmax - vmin))) : 0.0;
+function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr, active_col) local(norm, ang, px, py, clicked, hovering, tw, th, a0, a1, s_i, aa, x1, y1, x2, y2, now_t, ret, sens, wstep) (
+  ret = val;
+  norm = 0.0;
+  vmax > vmin ? ( norm = max(0.0, min(1.0, (val - vmin) / (vmax - vmin))); );
   // Track dots
   s_i = 0;
-  while (s_i <= 24) (
+  loop(25,
     aa = (-135.0 + (s_i / 24.0) * 270.0 - 90.0) * $pi / 180.0;
-    s_i / 24.0 <= norm && active_col ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.24, 0.27, 0.26, 1);
+    (s_i / 24.0 <= norm && active_col) ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.24, 0.27, 0.26, 1);
     x1 = cx + cos(aa) * (rad + 3);
     y1 = cy + sin(aa) * (rad + 3);
     x2 = cx + cos(aa) * (rad + 6);
@@ -615,7 +620,7 @@ function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr,
   // Knob cap
   gfx_set(0.15, 0.17, 0.165, 1);
   gfx_circle(cx, cy, rad, 1, 1);
-  gfx_set(drag_id == id ? 0.52 : 0.30, drag_id == id ? 0.66 : 0.34, drag_id == id ? 0.61 : 0.32, 1);
+  drag_id == id ? gfx_set(0.52, 0.66, 0.61, 1) : gfx_set(0.30, 0.34, 0.32, 1);
   gfx_circle(cx, cy, rad, 0, 1);
   // Pointer line
   ang = (-135.0 + norm * 270.0 - 90.0) * $pi / 180.0;
@@ -625,11 +630,13 @@ function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr,
   gfx_line(cx + cos(ang) * (rad * 0.32), cy + sin(ang) * (rad * 0.32), px, py, 1);
 
   // Label above
-  gfx_setfont(2, "Arial", 10, 'b');
-  gfx_set(0.68, 0.72, 0.70, 1);
-  gfx_measurestr(lbl, tw, th);
-  gfx_x = cx - tw * 0.5; gfx_y = cy - rad - 20;
-  gfx_drawstr(lbl);
+  strlen(lbl) > 0 ? (
+    gfx_setfont(2, "Arial", 10, 'b');
+    gfx_set(0.68, 0.72, 0.70, 1);
+    gfx_measurestr(lbl, tw, th);
+    gfx_x = cx - tw * 0.5; gfx_y = cy - rad - 20;
+    gfx_drawstr(lbl);
+  );
 
   // Value readout below
   gfx_setfont(2, "Arial", 11);
@@ -638,27 +645,46 @@ function draw_knob(id, cx, cy, rad, val, vmin, vmax, def_v, step_v, lbl, valstr,
   gfx_x = cx - tw * 0.5; gfx_y = cy + rad + 8;
   gfx_drawstr(valstr);
 
-  // Mouse interaction (drag vertical, double-click resets)
+  // Mouse interaction (drag vertical over dial/readout, wheel adjusts, double-click resets)
+  hovering = (mouse_x >= cx - rad - 10) && (mouse_x <= cx + rad + 10) && (mouse_y >= cy - rad - 8) && (mouse_y <= cy + rad + 24);
   clicked = (mouse_cap & 1) && !(last_mouse_cap & 1);
-  clicked && (mouse_x >= cx - rad - 6 && mouse_x <= cx + rad + 6 && mouse_y >= cy - rad - 6 && mouse_y <= cy + rad + 6) ? (
+
+  (clicked && hovering) ? (
     now_t = time_precise();
     (last_click_id == id && (now_t - last_click_time) < 0.32) ? (
       last_click_id = -1;
       drag_id = 0;
-      def_v;
+      ret = def_v;
     ) : (
       last_click_id = id;
       last_click_time = now_t;
       drag_id = id;
       drag_start_y = mouse_y;
       drag_start_val = val;
-      val;
     );
-  ) : (drag_id == id && (mouse_cap & 1)) ? (
-    a0 = (drag_start_y - mouse_y) / ((mouse_cap & 8) ? 480.0 : 145.0);
+  );
+
+  (drag_id == id && (mouse_cap & 1) && !clicked) ? (
+    sens = 145.0;
+    (mouse_cap & 8) ? ( sens = 480.0; );
+    a0 = (drag_start_y - mouse_y) / sens;
     a1 = max(vmin, min(vmax, drag_start_val + a0 * (vmax - vmin)));
-    step_v > 0 ? floor(a1 / step_v + 0.5) * step_v : a1;
-  ) : val;
+    step_v > 0 ? ( a1 = floor(a1 / step_v + 0.5) * step_v; );
+    ret = max(vmin, min(vmax, a1));
+  );
+
+  (hovering && mouse_wheel != 0 && drag_id == 0) ? (
+    wstep = (vmax - vmin) * 0.025;
+    (step_v > 0 && wstep < step_v) ? ( wstep = step_v; );
+    (mouse_cap & 8) ? ( wstep = (step_v > 0 ? step_v : wstep * 0.25); );
+    a1 = val + (mouse_wheel > 0 ? wstep : -wstep);
+    a1 = max(vmin, min(vmax, a1));
+    step_v > 0 ? ( a1 = floor(a1 / step_v + 0.5) * step_v; );
+    ret = max(vmin, min(vmax, a1));
+    mouse_wheel = 0;
+  );
+
+  ret;
 );
 
 function draw_toggle_btn(bx, by, bw, bh, lbl, active) local(hit, tw, th) (
@@ -675,6 +701,9 @@ function draw_toggle_btn(bx, by, bw, bh, lbl, active) local(hit, tw, th) (
   hit = (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= bx && mouse_x <= bx + bw && mouse_y >= by && mouse_y <= by + bh;
   hit;
 );
+
+// Initialize derived DSP parameters immediately so @sample never sees zeros
+sync_params();
 
 @slider
 sync_params();
@@ -739,7 +768,7 @@ hop_cnt >= hop_size ? (
       diff_buf[0] = 0.0;
       tau = 1;
       n_coarse = half_len * 0.5;
-      while (tau <= max_tau + 1) (
+      loop(max_tau + 1,
         acc = 0;
         i = 0;
         loop(n_coarse,
@@ -749,7 +778,7 @@ hop_cnt >= hop_size ? (
         );
         diff_buf[tau] = acc;
         run_sum += acc;
-        cmndf_buf[tau] = run_sum > 0.000000000001 ? (acc * tau) / run_sum : 1.0;
+        cmndf_buf[tau] = (run_sum > 0.000000000001 ? (acc * tau) / run_sum : 1.0);
         tau += 1;
       );
 
@@ -763,7 +792,7 @@ hop_cnt >= hop_size ? (
       log_tmin = log(min_tau) * inv_ln2;
 
       tau = min_tau;
-      while (tau <= max_tau) (
+      loop(max_tau - min_tau + 1,
         cv = cmndf_buf[tau];
         cv < 0.45 && cv <= cmndf_buf[tau - 1] && cv <= cmndf_buf[tau + 1] ? (
           emit = (1.0 - cv) * 2.6 - 0.08 * (log(tau) * inv_ln2 - log_tmin);
@@ -823,7 +852,7 @@ hop_cnt >= hop_size ? (
         last_voiced_midi = out_midi;
         last_rms = rms;
         unvoiced_cnt = 0;
-        det_freq = 440.0 * (2.0 ^ ((out_midi - 69.0) / 12.0));
+        det_freq = 440.0 * pow(2.0, (out_midi - 69.0) / 12.0);
         det_voiced = 1;
       );
     );
@@ -837,13 +866,13 @@ hop_cnt >= hop_size ? (
       act_voiced = 1;
       act_period = last_period;
       total_shift = max(-12, min(12, cur_shift + transpose_st));
-      target_ratio = 2.0 ^ (total_shift / 12.0);
+      target_ratio = pow(2.0, total_shift / 12.0);
       update_formant_tilt(total_shift, formant_on && corr_on);
     ) : (
       locked_midi = -1; cand_midi = -1; cand_streak = 0; cand_hold_sec = 0; trans_timer_sec = 0;
       hangover_cnt = 0; note_age_sec = 0; act_voiced = 0;
       cur_shift *= exp(-dt_sec / 0.018);
-      target_ratio = 2.0 ^ (max(-12, min(12, cur_shift)) / 12.0);
+      target_ratio = pow(2.0, max(-12, min(12, cur_shift)) / 12.0);
       update_formant_tilt(0, 0);
       disp_detected = 0;
     );
@@ -913,7 +942,7 @@ hop_cnt >= hop_size ? (
     );
 
     total_shift = max(-12.0, min(12.0, cur_shift + vib_off + transpose_st));
-    target_ratio = 2.0 ^ (total_shift / 12.0);
+    target_ratio = pow(2.0, total_shift / 12.0);
     update_formant_tilt(total_shift, formant_on);
     disp_detected = 1;
     disp_midi = locked_midi;
@@ -1007,7 +1036,10 @@ abs_out = max(abs(spl0), abs(spl1));
 out_env = abs_out > out_env ? abs_out : out_env * 0.9994;
 
 @gfx 760 400
-!(mouse_cap & 1) ? drag_id = 0;
+!(mouse_cap & 1) && drag_id > 0 ? (
+  drag_id = 0;
+  sliderchange(-1);
+);
 
 // Calm matte graphite & dusty sage embedded REAPER interface
 gfx_set(0.11, 0.13, 0.125, 1);
@@ -1025,7 +1057,7 @@ gfx_x = 14; gfx_y = 13;
 gfx_drawstr("BRAVOUA");
 gfx_set(0.88, 0.90, 0.89, 1);
 gfx_x = 80; gfx_y = 13;
-gfx_drawstr("· VOKALTUNE");
+gfx_drawstr("| VOKALTUNE");
 
 // Key selector button
 set_note_str(floor(slider1 + 0.5));
@@ -1033,6 +1065,8 @@ sprintf(#btn_key, "KEY: %s", #nstr);
 draw_toggle_btn(195, 8, 76, 24, #btn_key, 1) ? (
   slider1 = (floor(slider1 + 0.5) + 1) % 12;
   slider_automate(slider1);
+  sliderchange(slider1);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1042,6 +1076,8 @@ sprintf(#btn_sc, "%s", #sstr);
 draw_toggle_btn(279, 8, 108, 24, #btn_sc, 1) ? (
   slider2 = (floor(slider2 + 0.5) + 1) % 9;
   slider_automate(slider2);
+  sliderchange(slider2);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1050,13 +1086,17 @@ set_range_str(floor(slider11 + 0.5));
 draw_toggle_btn(395, 8, 86, 24, #rstr, 0) ? (
   slider11 = (floor(slider11 + 0.5) + 1) % 3;
   slider_automate(slider11);
+  sliderchange(slider11);
+  sliderchange(-1);
   sync_params();
 );
 
 // Bypass button
 draw_toggle_btn(gfx_w - 102, 8, 88, 24, slider14 > 0.5 ? "BYPASS ON" : "ACTIVE", slider14 < 0.5) ? (
-  slider14 = slider14 > 0.5 ? 0 : 1;
+  slider14 = (slider14 > 0.5 ? 0 : 1);
   slider_automate(slider14);
+  sliderchange(slider14);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1071,8 +1111,9 @@ sprintf(#s_spd, "%.1f ms", slider3);
 new_v = draw_knob(1, 64, 110, 28, slider3, 0.1, 800, 18, 0.1, "SPEED", #s_spd, 1);
 abs(new_v - slider3) > 0.001 ? (
   slider3 = new_v;
-  slider21 > 0.5 ? ( slider18 = new_v; slider_automate(slider18); );
+  slider21 > 0.5 ? ( slider18 = new_v; slider_automate(slider18); sliderchange(slider18); );
   slider_automate(slider3);
+  sliderchange(slider3);
   sync_params();
 );
 
@@ -1082,6 +1123,7 @@ new_v = draw_knob(2, 140, 100, 18, slider19, 0, 100, 0, 1, "TOL C", #s_tc, slide
 abs(new_v - slider19) > 0.001 ? (
   slider19 = new_v;
   slider_automate(slider19);
+  sliderchange(slider19);
   sync_params();
 );
 
@@ -1091,14 +1133,17 @@ new_v = draw_knob(3, 196, 100, 18, slider20, 0, 500, 0, 5, "TOL T", #s_tt, slide
 abs(new_v - slider20) > 0.001 ? (
   slider20 = new_v;
   slider_automate(slider20);
+  sliderchange(slider20);
   sync_params();
 );
 
 // LINK button
 draw_toggle_btn(138, 148, 60, 20, "LINK", slider21 > 0.5) ? (
-  slider21 = slider21 > 0.5 ? 0 : 1;
-  slider21 > 0.5 ? ( slider18 = slider3; slider_automate(slider18); );
+  slider21 = (slider21 > 0.5 ? 0 : 1);
+  slider21 > 0.5 ? ( slider18 = slider3; slider_automate(slider18); sliderchange(slider18); );
   slider_automate(slider21);
+  sliderchange(slider21);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1107,17 +1152,20 @@ sprintf(#s_trn, "%.1f ms", slider18);
 new_v = draw_knob(4, 272, 110, 28, slider18, 0.1, 800, 40, 0.1, "TRANSITION", #s_trn, 1);
 abs(new_v - slider18) > 0.001 ? (
   slider18 = new_v;
-  slider21 > 0.5 ? ( slider3 = new_v; slider_automate(slider3); );
+  slider21 > 0.5 ? ( slider3 = new_v; slider_automate(slider3); sliderchange(slider3); );
   slider_automate(slider18);
+  sliderchange(slider18);
   sync_params();
 );
 
-// VIBRATO bar (ON toggle + 0–200% slider)
+// VIBRATO bar (ON toggle + 0-200% slider)
 gfx_set(0.22, 0.25, 0.24, 1);
 gfx_line(22, 188, 316, 188);
 draw_toggle_btn(24, 204, 62, 24, slider22 > 0.5 ? "VIB ON" : "VIB OFF", slider22 > 0.5) ? (
-  slider22 = slider22 > 0.5 ? 0 : 1;
+  slider22 = (slider22 > 0.5 ? 0 : 1);
   slider_automate(slider22);
+  sliderchange(slider22);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1136,13 +1184,15 @@ thx = vsx + vsw * vnorm;
 gfx_set(0.90, 0.92, 0.90, 1);
 gfx_rect(thx - 4, vsy - 5, 8, vsh + 10);
 // Mouse drag on vibrato slider (locked when VIB OFF; double-click resets to 100%)
-slider22 > 0.5 && (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6 && mouse_x <= vsx + vsw + 6 && mouse_y >= vsy - 10 && mouse_y <= vsy + vsh + 10 ? (
+(slider22 > 0.5 && (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6 && mouse_x <= vsx + vsw + 6 && mouse_y >= vsy - 10 && mouse_y <= vsy + vsh + 10) ? (
   now_vt = time_precise();
   (last_click_id == 50 && (now_vt - last_click_time) < 0.32) ? (
     last_click_id = -1;
     drag_id = 0;
     slider6 = 100;
     slider_automate(slider6);
+    sliderchange(slider6);
+    sliderchange(-1);
     sync_params();
   ) : (
     last_click_id = 50;
@@ -1150,9 +1200,10 @@ slider22 > 0.5 && (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= vsx - 6
     drag_id = 50;
   );
 );
-slider22 > 0.5 && drag_id == 50 && (mouse_cap & 1) ? (
+(slider22 > 0.5 && drag_id == 50 && (mouse_cap & 1)) ? (
   slider6 = max(0, min(200, floor(((mouse_x - vsx) / vsw) * 200 + 0.5)));
   slider_automate(slider6);
+  sliderchange(slider6);
   sync_params();
 );
 gfx_setfont(2, "Arial", 11, 'b');
@@ -1170,15 +1221,15 @@ gfx_circle(cx, cy, 78, 0, 1);
 
 seg_n = 36;
 half_n = seg_n * 0.5;
-lit_n = disp_detected ? floor((abs(disp_cents) / 100.0) * half_n + 0.5) : 0;
+lit_n = (disp_detected ? floor((abs(disp_cents) / 100.0) * half_n + 0.5) : 0);
 si = 0;
-while (si < seg_n) (
+loop(seg_n,
   ang = (-130 + (si + 0.5) * (260.0 / seg_n) - 90) * $pi / 180.0;
   is_r = si >= half_n;
-  dist = is_r ? (si - half_n + 1) : (half_n - si);
+  dist = (is_r ? (si - half_n + 1) : (half_n - si));
   is_lit = disp_detected && ((disp_cents > 2 && is_r && dist <= lit_n) || (disp_cents < -2 && !is_r && dist <= lit_n));
   is_lit ? (
-    abs(disp_cents) > 38 || slider14 > 0.5 || slider16 < 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.52, 0.66, 0.61, 1);
+    (abs(disp_cents) > 38 || slider14 > 0.5 || slider16 < 0.5) ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.52, 0.66, 0.61, 1);
   ) : (
     gfx_set(0.20, 0.23, 0.22, 1);
   );
@@ -1190,7 +1241,7 @@ while (si < seg_n) (
 
 gfx_setfont(3, "Arial", 36, 'b');
 disp_detected ? (
-  slider14 > 0.5 || slider16 < 0.5 ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.62, 0.75, 0.69, 1);
+  (slider14 > 0.5 || slider16 < 0.5) ? gfx_set(0.77, 0.64, 0.48, 1) : gfx_set(0.62, 0.75, 0.69, 1);
   pc = ((disp_midi % 12) + 12) % 12;
   set_note_str(pc);
   gfx_measurestr(#nstr, tw, th);
@@ -1223,8 +1274,10 @@ gfx_rect(mx_r + 1, mt + mh - out_h, 8, out_h);
 
 // ---- RIGHT PANEL: CORRECTION ON + % + FORMANT ----
 draw_toggle_btn(584, 64, 62, 22, slider16 > 0.5 ? "ON" : "OFF", slider16 > 0.5) ? (
-  slider16 = slider16 > 0.5 ? 0 : 1;
+  slider16 = (slider16 > 0.5 ? 0 : 1);
   slider_automate(slider16);
+  sliderchange(slider16);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1238,12 +1291,15 @@ new_v = draw_knob(5, 659, 134, 30, slider17, 1, 100, 100, 1, "", #s_cor, slider1
 abs(new_v - slider17) > 0.001 ? (
   slider17 = new_v;
   slider_automate(slider17);
+  sliderchange(slider17);
   sync_params();
 );
 
 draw_toggle_btn(584, 206, 150, 26, slider23 > 0.5 ? "FORMANT: Corrected" : "FORMANT: Non-Corr", slider23 > 0.5) ? (
-  slider23 = slider23 > 0.5 ? 0 : 1;
+  slider23 = (slider23 > 0.5 ? 0 : 1);
   slider_automate(slider23);
+  sliderchange(slider23);
+  sliderchange(-1);
   sync_params();
 );
 
@@ -1251,46 +1307,46 @@ draw_toggle_btn(584, 206, 150, 26, slider23 > 0.5 ? "FORMANT: Corrected" : "FORM
 ky2 = 304;
 sprintf(#s_flx, "%d%%", floor(slider5 + 0.5));
 new_v = draw_knob(6, 58, ky2, 18, slider5, 0, 100, 30, 1, "FLEX", #s_flx, 1);
-abs(new_v - slider5) > 0.001 ? ( slider5 = new_v; slider_automate(slider5); sync_params(); );
+abs(new_v - slider5) > 0.001 ? ( slider5 = new_v; slider_automate(slider5); sliderchange(slider5); sync_params(); );
 
 sprintf(#s_hum, "%d%%", floor(slider4 + 0.5));
 new_v = draw_knob(7, 148, ky2, 18, slider4, 0, 100, 25, 1, "HUMAN", #s_hum, 1);
-abs(new_v - slider4) > 0.001 ? ( slider4 = new_v; slider_automate(slider4); sync_params(); );
+abs(new_v - slider4) > 0.001 ? ( slider4 = new_v; slider_automate(slider4); sliderchange(slider4); sync_params(); );
 
 sprintf(#s_sib, "%d%%", floor(slider15 + 0.5));
 new_v = draw_knob(8, 238, ky2, 18, slider15, 0, 100, 85, 1, "SIB GUARD", #s_sib, 1);
-abs(new_v - slider15) > 0.001 ? ( slider15 = new_v; slider_automate(slider15); sync_params(); );
+abs(new_v - slider15) > 0.001 ? ( slider15 = new_v; slider_automate(slider15); sliderchange(slider15); sync_params(); );
 
 sprintf(#s_gat, "%d dB", floor(slider10 + 0.5));
 new_v = draw_knob(9, 328, ky2, 18, slider10, -60, -10, -38, 1, "GATE", #s_gat, 1);
-abs(new_v - slider10) > 0.001 ? ( slider10 = new_v; slider_automate(slider10); sync_params(); );
+abs(new_v - slider10) > 0.001 ? ( slider10 = new_v; slider_automate(slider10); sliderchange(slider10); sync_params(); );
 
 sprintf(#s_mix, "%d%%", floor(slider9 + 0.5));
 new_v = draw_knob(10, 418, ky2, 18, slider9, 0, 100, 100, 1, "MIX", #s_mix, 1);
-abs(new_v - slider9) > 0.001 ? ( slider9 = new_v; slider_automate(slider9); sync_params(); );
+abs(new_v - slider9) > 0.001 ? ( slider9 = new_v; slider_automate(slider9); sliderchange(slider9); sync_params(); );
 
 sprintf(#s_trp, "%+d st", floor(slider8 + 0.5));
 new_v = draw_knob(11, 508, ky2, 18, slider8, -12, 12, 0, 1, "TRANS", #s_trp, 1);
-abs(new_v - slider8) > 0.001 ? ( slider8 = new_v; slider_automate(slider8); sync_params(); );
+abs(new_v - slider8) > 0.001 ? ( slider8 = new_v; slider_automate(slider8); sliderchange(slider8); sync_params(); );
 
 sprintf(#s_ref, "%.1f", slider12);
 new_v = draw_knob(12, 598, ky2, 18, slider12, 415, 465, 440, 0.5, "REF Hz", #s_ref, 1);
-abs(new_v - slider12) > 0.001 ? ( slider12 = new_v; slider_automate(slider12); sync_params(); );
+abs(new_v - slider12) > 0.001 ? ( slider12 = new_v; slider_automate(slider12); sliderchange(slider12); sync_params(); );
 
 sprintf(#s_out, "%+.1fdB", slider13);
 new_v = draw_knob(13, 692, ky2, 18, slider13, -12, 12, 0, 0.5, "OUT", #s_out, 1);
-abs(new_v - slider13) > 0.001 ? ( slider13 = new_v; slider_automate(slider13); sync_params(); );
+abs(new_v - slider13) > 0.001 ? ( slider13 = new_v; slider_automate(slider13); sliderchange(slider13); sync_params(); );
 
 // ---- BOTTOM: INTERACTIVE 12-NOTE SCALE MASK BAR ----
 ky = gfx_h - 46;
 kh = 34;
 kw = (gfx_w - 28) / 12;
 ni = 0;
-while (ni < 12) (
+loop(12,
   kx = 14 + ni * kw;
   on = scale_mask[ni] > 0.5;
-  (mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= kx && mouse_x < kx + kw - 2 && mouse_y >= ky && mouse_y <= ky + kh ? (
-    scale_mask[ni] = on ? 0 : 1;
+  ((mouse_cap & 1) && !(last_mouse_cap & 1) && mouse_x >= kx && mouse_x < kx + kw - 2 && mouse_y >= ky && mouse_y <= ky + kh) ? (
+    scale_mask[ni] = (on ? 0 : 1);
     on = !on;
   );
   on ? (
@@ -1300,7 +1356,7 @@ while (ni < 12) (
   );
   gfx_rect(kx, ky, kw - 3, kh);
   gfx_setfont(2, "Arial", 11, 'b');
-  on && ni == floor(slider1 + 0.5) ? gfx_set(0.08, 0.10, 0.095, 1) : on ? gfx_set(0.88, 0.91, 0.89, 1) : gfx_set(0.45, 0.49, 0.47, 1);
+  (on && ni == floor(slider1 + 0.5)) ? gfx_set(0.08, 0.10, 0.095, 1) : (on ? gfx_set(0.88, 0.91, 0.89, 1) : gfx_set(0.45, 0.49, 0.47, 1));
   set_note_str(ni);
   gfx_measurestr(#nstr, nw, nh);
   gfx_x = kx + (kw - 3 - nw) * 0.5;
@@ -1479,7 +1535,7 @@ if fxIndex >= 0 then
   reaper.TrackFX_Show(track, fxIndex, 3) -- Open floating plugin UI
 else
   reaper.ShowMessageBox(
-    "Папку BravoUA ще не знайдено у теці Effects.\\nСкопіюйте її в Options -> Show REAPER resource path -> Effects\\BravoUA, потім натисніть F5 у вікні FX.",
+    "Папку BravoUA ще не знайдено у теці Effects.\\nСкопіюйте її в Options -> Show REAPER resource path -> Effects/BravoUA, потім натисніть F5 у вікні FX.",
     "BravoUA",
     0
   )
