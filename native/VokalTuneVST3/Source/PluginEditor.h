@@ -20,7 +20,7 @@ public:
     void resized() override;
 
 private:
-    struct LabeledKnob final : public juce::Component {
+    struct LabeledKnob final : public juce::Component, public juce::SettableTooltipClient {
         LabeledKnob(const juce::String& titleText, const juce::String& suffixText,
                     bool large, vokaltune::VokalTuneLookAndFeel& lf,
                     std::function<juce::String(double)> customFormatter = {});
@@ -35,7 +35,7 @@ private:
         std::function<juce::String(double)> formatter;
     };
 
-    class CircularPitchDial final : public juce::Component {
+    class CircularPitchDial final : public juce::Component, public juce::SettableTooltipClient {
     public:
         explicit CircularPitchDial(vokaltune::VokalTuneLookAndFeel& lf) : lf_(lf) {}
         void update(bool voiced, int targetMidi, float centErr, float inDb, float outDb,
@@ -53,7 +53,7 @@ private:
         bool correctionOff_ = false;
     };
 
-    class PianoScaleBar final : public juce::Component {
+    class PianoScaleBar final : public juce::Component, public juce::SettableTooltipClient {
     public:
         PianoScaleBar(juce::AudioProcessorValueTreeState& apvtsIn, vokaltune::VokalTuneLookAndFeel& lf);
         void setLiveState(int activeMidi, int rootNote, int rangeIdx);
@@ -73,7 +73,7 @@ private:
         int rangeIdx_ = 1;
     };
 
-    class AraPitchGraphView final : public juce::Component {
+    class AraPitchGraphView final : public juce::Component, public juce::SettableTooltipClient {
     public:
         AraPitchGraphView(VokalTuneAudioProcessor& proc, vokaltune::VokalTuneLookAndFeel& lf);
         void refreshFromAra();
@@ -109,9 +109,15 @@ private:
     void runAutoKey();
     void updateThemeColours();
     void updateToggleLabels();
+    void setupTooltips();
+    void setDefaultStatus(const juce::String& text);
+    void updateHoverHint();
 
     VokalTuneAudioProcessor& processor_;
     vokaltune::VokalTuneLookAndFeel lookAndFeel_{true};
+    juce::TooltipWindow tooltipWindow_{this, 350};
+    juce::String defaultStatusText_;
+    juce::String activeHoverHint_;
     bool graphMode_ = false;
     bool updatingScaleInternally_ = false;
     bool syncingLink_ = false;

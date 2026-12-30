@@ -114,6 +114,10 @@ public:
         setColour(juce::Slider::textBoxTextColourId, palette_.text);
         setColour(juce::Slider::textBoxBackgroundColourId, controlBg);
         setColour(juce::Slider::textBoxOutlineColourId, palette_.border);
+
+        setColour(juce::TooltipWindow::backgroundColourId, menuBg);
+        setColour(juce::TooltipWindow::textColourId, palette_.text);
+        setColour(juce::TooltipWindow::outlineColourId, palette_.borderStrong);
     }
 
     bool isDark() const noexcept { return isDark_; }

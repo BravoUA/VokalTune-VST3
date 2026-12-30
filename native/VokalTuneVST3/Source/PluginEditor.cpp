@@ -630,10 +630,9 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
         const int root = juce::jmax(0, keyBox_.getSelectedItemIndex());
         const int scale = juce::jmax(0, scaleBox_.getSelectedItemIndex());
         vokaltune::params::applyScaleMaskToApvts(processor_.apvts, vokaltune::buildScaleMask(root, scale));
-        statusLine_.setText("Scale: " + vokaltune::params::noteNames()[root] + " " +
-                                vokaltune::params::scaleNames()[scale] +
-                                "  |  Click piano keys to toggle notes",
-                            juce::dontSendNotification);
+        setDefaultStatus("Scale: " + vokaltune::params::noteNames()[root] + " " +
+                         vokaltune::params::scaleNames()[scale] +
+                         "  |  " + juce::String::fromUTF8("Натисни клавішу піаніно щоб змінити ноти ладу"));
         if (piano_) piano_->repaint();
     };
     keyBox_.onChange = updateMaskFromCombos;
@@ -871,14 +870,15 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
         processor_.apvts, vokaltune::params::kHarmonyDegree2, harmonyV2Box_);
 
     // Row 5: Piano
-    statusLine_.setText("Click piano keys to toggle scale notes  |  Double-click any knob to reset  |  Drag notes in Graph (ARA)",
-                        juce::dontSendNotification);
-    statusLine_.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::plain)));
+    defaultStatusText_ = juce::String::fromUTF8("Наведи курсор на будь-який регулятор для підказки  |  Подвійний клік скидає ручку  |  Клік по клавішах змінює лад");
+    statusLine_.setText(defaultStatusText_, juce::dontSendNotification);
+    statusLine_.setFont(juce::Font(juce::FontOptions(10.8f, juce::Font::plain)));
     addAndMakeVisible(statusLine_);
 
     piano_ = std::make_unique<PianoScaleBar>(processor_.apvts, lookAndFeel_);
     addAndMakeVisible(*piano_);
 
+    setupTooltips();
     updateThemeColours();
     updateToggleLabels();
     processor_.notifyEditorOpened();
@@ -1011,8 +1011,7 @@ void VokalTuneAudioProcessorEditor::runAutoKey() {
     juce::ignoreUnused(mod);
     if (src != nullptr) {
         if (src->isAnalyzing()) {
-            statusLine_.setText("Analyzing vocal clip via ARA2... click Auto Key again shortly.",
-                                juce::dontSendNotification);
+            setDefaultStatus(juce::String::fromUTF8("Йде аналіз кліпу через ARA2... натисни Auto Key ще раз за секунду."));
             return;
         }
         if (auto analysis = src->getAnalysisResult()) {
@@ -1034,29 +1033,133 @@ void VokalTuneAudioProcessorEditor::runAutoKey() {
                     vokaltune::buildScaleMask(root, scale));
                 updatingScaleInternally_ = false;
                 processor_.syncParametersToAra(true);
-                statusLine_.setText("Auto Key detected: " +
-                                        vokaltune::params::noteNames()[root] + " " +
-                                        vokaltune::params::scaleNames()[scale] +
-                                        " (" + juce::String(confPct) + "%)",
-                                    juce::dontSendNotification);
+                setDefaultStatus(juce::String::fromUTF8("Auto Key визначив: ") +
+                                 vokaltune::params::noteNames()[root] + " " +
+                                 vokaltune::params::scaleNames()[scale] +
+                                 " (" + juce::String(confPct) + "%)");
                 piano_->repaint();
                 return;
             }
         }
         if (auto* dc = processor_.getVokalTuneDocumentController()) {
             dc->startAnalysisIfNeeded(src, true);
-            statusLine_.setText("Re-analyzing vocal clip via ARA2... click Auto Key again shortly.",
-                                juce::dontSendNotification);
+            setDefaultStatus(juce::String::fromUTF8("Повторний аналіз кліпу через ARA2... натисни Auto Key ще раз за секунду."));
             return;
         }
     }
 #endif
-    statusLine_.setText("Auto Key uses ARA2 clip analysis - insert on an audio item in REAPER or set Key/Scale manually.",
-                        juce::dontSendNotification);
+    setDefaultStatus(juce::String::fromUTF8("Auto Key працює з ARA2-кліпом - обери Key/Scale вручну або відкрий як ARA2 на аудіокліпі."));
+}
+
+void VokalTuneAudioProcessorEditor::setDefaultStatus(const juce::String& text) {
+    defaultStatusText_ = text;
+    if (activeHoverHint_.isEmpty()) {
+        statusLine_.setText(defaultStatusText_, juce::dontSendNotification);
+        statusLine_.setColour(juce::Label::textColourId, lookAndFeel_.palette().textMuted);
+    }
+}
+
+void VokalTuneAudioProcessorEditor::setupTooltips() {
+    auto tip = [](juce::SettableTooltipClient& c, const char* utf8) {
+        c.setTooltip(juce::String::fromUTF8(utf8));
+    };
+    auto knobTip = [&](const std::unique_ptr<LabeledKnob>& k, const char* utf8) {
+        if (!k) return;
+        const auto s = juce::String::fromUTF8(utf8);
+        k->setTooltip(s);
+        k->slider.setTooltip(s);
+    };
+
+    // Top bar
+    tip(qualityButton_, "HQ Mode / Low-Lat: HQ подвоює частоту аналізу для точнішої корекції; Low-Lat економить CPU для живого співу.");
+    tip(midiTargetButton_, "MIDI Target: дозволяє задавати цільову ноту напряму з MIDI-треку або клавіатури.");
+    tip(themeButton_, "Тема: перемикання між темним (Dark) і світлим (Light) оформленням плагіна.");
+    tip(bypassButton_, "Active / Bypassed: вмикає або повністю обходить обробку плагіна.");
+
+    // Key/scale/preset strip
+    knobTip(gateKnob_, "Gate: поріг гучності (-60..-10 dB). Тихіші шуми й дихання нижче цього рівня не тюнуються.");
+    tip(keyBox_, "Key: тоніка (коренева нота) тональності композиції.");
+    tip(scaleBox_, "Scale: лад (Major, Minor, Harmonic Minor, Dorian, Chromatic тощо).");
+    tip(rangeBox_, "Vocal Range: діапазон голосу (Alto/Tenor покриває більшість чоловічих і жіночих партій до C6).");
+    tip(autoKeyButton_, "Auto Key: автоматично визначає тональність вокального кліпу (працює в режимі ARA2).");
+    tip(presetBox_, "Preset: готові стартові налаштування для попу, плавного сучасного автотюну або жорсткого ефекту.");
+    tip(autoModeButton_, "Auto Mode: автоматична корекція висоти тону в реальному часі.");
+    tip(graphModeButton_, "Graph (ARA): ручне редагування окремих нот вокалу на графіку (потрібен ARA2 у REAPER).");
+
+    knobTip(formantShiftKnob_, "Formant Shift: зсув тембру голосу в півтонах (вгору - світліший/вищий, вниз - глибший).");
+    knobTip(transposeKnob_, "Transpose: зсув готового вокалу вгору або вниз на цілі півтони.");
+    knobTip(refHzKnob_, "Ref Hz: опорний стрій ноти Ля (стандартно 440.0 Гц).");
+    knobTip(mixKnob_, "Mix: баланс між необробленим (0%) і відкорегованим (100%) вокалом.");
+    knobTip(outputGainKnob_, "Out: вихідна гучність плагіна (-12..+12 dB).");
+
+    // Left panel: Speed, Tolerance, Transition, Link, Vibrato
+    knobTip(retuneKnob_, "SPEED: швидкість підтягування атаки ноти до тону (0.1 мс = роботизований ефект, 15-40 мс = природно).");
+    knobTip(tolCentsKnob_, "TOLERANCE CENTS: відхилення в центах перед переходом на нову ноту (Off = перехід одразу).");
+    knobTip(tolTimeKnob_, "TOLERANCE TIME: скільки часу (мс) нота має триматися, перш ніж плагін перемкнеться на неї (Off = одразу).");
+    knobTip(noteTransitionKnob_, "TRANSITION: плавність переходу (глісандо) між сусідніми нотами.");
+    tip(linkButton_, "LINK: зв'язує регулятори SPEED і TRANSITION для одночасної зміни обох значень.");
+
+    tip(vibratoOnButton_, "VIBRATO ON/OFF: вмикає або вимикає керування вібрато.");
+    tip(vibratoSlider_, "VIBRATO (%): 100% = природне вібрато, менше = вирівнює в пряму лінію, більше = підсилює коливання.");
+    tip(vibratoReadout_, "VIBRATO (%): поточний рівень збереження або підсилення вібрато.");
+
+    // Center dial & Right panel
+    if (pitchDial_) tip(*pitchDial_, "Шкала висоти тону: показує поточну цільову ноту, відхилення в центах і рівні IN/OUT.");
+    tip(correctionOnButton_, "CORRECTION ON/OFF: вмикає або вимикає корекцію висоти (детекція ноти залишається активною).");
+    tip(correctionReadout_, "CORRECTION (%): поточна сила підтягування вокалу до цільової ноти.");
+    knobTip(correctionKnob_, "AMOUNT (1-100%): сила підтягування до цільової ноти (100% = максимальне вирівнювання).");
+    tip(formantModeButton_, "FORMANT: Corrected зберігає природний тембр голосу без ефекту 'бурундука'; Non-Corr змінює тембр разом із нотою.");
+
+    // ARA graph
+    if (araGraph_) tip(*araGraph_, "ARA Pitch Graph: тягни блоки нот вгору/вниз для ручної корекції; подвійний клік скидає ноту.");
+    tip(resetAraEditsButton_, "Reset Note Edits: скидає всі ручні зсуви нот на графіку ARA.");
+
+    // Bottom expression & harmony strip
+    knobTip(flexKnob_, "Flex-Tune: послаблює корекцію, коли співаєш далеко від ноти, зберігаючи живу інтонацію.");
+    knobTip(humanizeKnob_, "Humanize: пом'якшує тюнінг на довгих протяжних нотах, щоб вокал не звучав штучно.");
+    knobTip(sibilantGuardKnob_, "Sib Guard: захист приголосних (с, ш, ц, ф) і дихання від спотворень автотюном.");
+    knobTip(vibratoRateKnob_, "Vib Rate: частота синтезованого вібрато (3.5-8.0 Гц), коли VIBRATO > 100%.");
+    knobTip(vibratoOnsetKnob_, "Vib Onset: затримка (мс) перед появою вібрато на початку ноти.");
+    tip(harmonyButton_, "Harmony ON/Off: вмикає генерацію двох додаткових бек-вокальних голосів у тональності.");
+    knobTip(harmonyMixKnob_, "H-Mix: гучність підмішування гармонійних голосів.");
+    tip(harmonyV1Box_, "Harmony Voice 1: інтервал першого додаткового голосу (наприклад, +3rd).");
+    tip(harmonyV2Box_, "Harmony Voice 2: інтервал другого додаткового голосу (наприклад, -3rd).");
+
+    if (piano_) tip(*piano_, "Клавіатура ладу: клікай по клавішах щоб вмикати/вимикати дозволені ноти для автотюну.");
+}
+
+void VokalTuneAudioProcessorEditor::updateHoverHint() {
+    juce::String newHint;
+    const auto mousePos = getMouseXYRelative();
+    if (getLocalBounds().contains(mousePos)) {
+        if (auto* comp = getComponentAt(mousePos)) {
+            while (comp != nullptr && comp != this) {
+                if (auto* tc = dynamic_cast<juce::TooltipClient*>(comp)) {
+                    const auto t = tc->getTooltip();
+                    if (t.isNotEmpty()) {
+                        newHint = t;
+                        break;
+                    }
+                }
+                comp = comp->getParentComponent();
+            }
+        }
+    }
+    if (newHint != activeHoverHint_) {
+        activeHoverHint_ = newHint;
+        if (activeHoverHint_.isNotEmpty()) {
+            statusLine_.setText(activeHoverHint_, juce::dontSendNotification);
+            statusLine_.setColour(juce::Label::textColourId, lookAndFeel_.palette().text);
+        } else {
+            statusLine_.setText(defaultStatusText_, juce::dontSendNotification);
+            statusLine_.setColour(juce::Label::textColourId, lookAndFeel_.palette().textMuted);
+        }
+    }
 }
 
 void VokalTuneAudioProcessorEditor::timerCallback() {
     updateToggleLabels();
+    updateHoverHint();
 
     const auto& tel = processor_.getActiveTelemetry();
     const auto snap = vokaltune::params::readSnapshot(processor_.apvts);
