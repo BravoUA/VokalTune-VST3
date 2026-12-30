@@ -43,12 +43,15 @@ public:
 
     vokaltune::AtomicTelemetry& getActiveTelemetry() noexcept;
     bool hasAraBinding() const noexcept;
+    bool isPlaybackOnly() const noexcept;
+    void notifyEditorOpened() noexcept;
+    void notifyEditorClosed() noexcept;
 
 #if JucePlugin_Enable_ARA
     vokaltune::VokalTuneDocumentController* getVokalTuneDocumentController() const noexcept;
 #endif
 
-    void syncParametersToAra() noexcept;
+    void syncParametersToAra(bool fromEditorOrUser = false) noexcept;
     void applyFactoryPreset(int index);
 
 private:
@@ -56,6 +59,7 @@ private:
 
     vokaltune::VocalTunerEngine realtimeEngine_;
     vokaltune::AtomicTelemetry localTelemetry_;
+    std::atomic<int> activeEditorCount_{0};
     int currentProgram_ = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VokalTuneAudioProcessor)

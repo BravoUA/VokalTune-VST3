@@ -262,6 +262,12 @@ public:
         const auto timeOpt = positionInfo.getTimeInSamples();
         if (!timeOpt.hasValue() || !positionInfo.getIsPlaying() || numSamples <= 0) {
             buffer.clear();
+            sharedTelemetry_.signalDetected.store(false, std::memory_order_relaxed);
+            sharedTelemetry_.confidence.store(0.0f, std::memory_order_relaxed);
+            const float prevIn = sharedTelemetry_.inputLevelDb.load(std::memory_order_relaxed);
+            const float prevOut = sharedTelemetry_.outputLevelDb.load(std::memory_order_relaxed);
+            sharedTelemetry_.inputLevelDb.store(std::max(-60.0f, prevIn - 4.0f), std::memory_order_relaxed);
+            sharedTelemetry_.outputLevelDb.store(std::max(-60.0f, prevOut - 4.0f), std::memory_order_relaxed);
             return true;
         }
 
@@ -320,6 +326,8 @@ public:
             constexpr int kSubBlock = 32;
             float* subPtrs[8]{};
             const int safeCh = std::min(procCh, 8);
+            float blockInDb = -60.0f;
+            float blockOutDb = -60.0f;
             for (int off = 0; off < numToRead; off += kSubBlock) {
                 const int subLen = std::min(kSubBlock, numToRead - off);
                 float extraSemitones = 0.0f;
@@ -338,7 +346,11 @@ public:
                     subPtrs[ch] = tempBuffer_.getWritePointer(ch, off);
                 }
                 engine_.processBlock(subPtrs, safeCh, subLen, params, &sharedTelemetry_, extraSemitones);
+                blockInDb = std::max(blockInDb, sharedTelemetry_.inputLevelDb.load(std::memory_order_relaxed));
+                blockOutDb = std::max(blockOutDb, sharedTelemetry_.outputLevelDb.load(std::memory_order_relaxed));
             }
+            sharedTelemetry_.inputLevelDb.store(blockInDb, std::memory_order_relaxed);
+            sharedTelemetry_.outputLevelDb.store(blockOutDb, std::memory_order_relaxed);
 
             if (!didRenderAny) {
                 buffer.clear();
@@ -355,6 +367,12 @@ public:
 
         if (!didRenderAny) {
             buffer.clear();
+            sharedTelemetry_.signalDetected.store(false, std::memory_order_relaxed);
+            sharedTelemetry_.confidence.store(0.0f, std::memory_order_relaxed);
+            const float prevIn = sharedTelemetry_.inputLevelDb.load(std::memory_order_relaxed);
+            const float prevOut = sharedTelemetry_.outputLevelDb.load(std::memory_order_relaxed);
+            sharedTelemetry_.inputLevelDb.store(std::max(-60.0f, prevIn - 4.0f), std::memory_order_relaxed);
+            sharedTelemetry_.outputLevelDb.store(std::max(-60.0f, prevOut - 4.0f), std::memory_order_relaxed);
         }
         return success;
     }
@@ -416,17 +434,33 @@ public:
 
     AtomicTunerParams sharedParams;
     AtomicTelemetry sharedTelemetry;
+    std::atomic<bool> hasEditorParams{false};
+    std::atomic<bool> hasAnyParams{false};
+
+    void updateSharedParams(const TunerParamsSnapshot& next, bool fromEditorOrUser) noexcept {
+        if (fromEditorOrUser) {
+            sharedParams.store(next);
+            hasEditorParams.store(true, std::memory_order_release);
+            hasAnyParams.store(true, std::memory_order_release);
+        } else if (!hasEditorParams.load(std::memory_order_acquire)) {
+            sharedParams.store(next);
+            hasAnyParams.store(true, std::memory_order_release);
+        }
+    }
 
     juce::ScopedTryReadLock getProcessingLock() override {
         return juce::ScopedTryReadLock(processBlockLock_);
     }
 
-    void startAnalysisIfNeeded(VokalTuneAudioSource* source) {
+    void startAnalysisIfNeeded(VokalTuneAudioSource* source, bool forceReanalyze = false) {
         if (source == nullptr || !source->isSampleAccessEnabled()) return;
         auto store = source->store;
-        if (store->analyzed.load(std::memory_order_acquire)) return;
+        if (!forceReanalyze && store->analyzed.load(std::memory_order_acquire)) return;
         bool expected = false;
         if (!store->analyzing.compare_exchange_strong(expected, true)) return;
+        if (forceReanalyze) {
+            store->analyzed.store(false, std::memory_order_release);
+        }
 
         const double sr = source->getSampleRate();
         const juce::int64 total = source->getSampleCount();
@@ -445,9 +479,10 @@ public:
             return;
         }
         const auto params = sharedParams.load();
+        const float analysisGateDb = std::min(params.inputGateDb, -48.0f);
 
         source->notifyAnalysisProgressStarted();
-        analysisPool_.addJob([source, store, reader, samplesToRead, sr, chCount, params]() {
+        analysisPool_.addJob([source, store, reader, samplesToRead, sr, chCount, params, analysisGateDb]() {
             if (!store->alive.load(std::memory_order_acquire) || !reader->isValid()) return;
 
             std::vector<float> mono(static_cast<size_t>(samplesToRead), 0.0f);
@@ -472,7 +507,7 @@ public:
             auto result = std::make_shared<OfflineAnalysisResult>(analyzeMonoBufferOffline(
                 mono.data(), static_cast<int64_t>(pos), sr,
                 static_cast<VocalRange>(params.inputType),
-                params.inputGateDb,
+                analysisGateDb,
                 params.referencePitchHz));
 
             if (!store->alive.load(std::memory_order_acquire)) return;

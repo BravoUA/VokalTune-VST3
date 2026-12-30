@@ -10,6 +10,15 @@ namespace {
 #if JucePlugin_Enable_ARA
 std::pair<vokaltune::VokalTuneAudioSource*, vokaltune::VokalTuneAudioModification*>
 findPrimaryAraTargets(VokalTuneAudioProcessor& proc) {
+    if (auto* pr = proc.getPlaybackRenderer()) {
+        for (const auto* region : pr->getPlaybackRegions()) {
+            if (auto* mod = region->getAudioModification<vokaltune::VokalTuneAudioModification>()) {
+                if (auto* src = mod->getAudioSource<vokaltune::VokalTuneAudioSource>()) {
+                    return {src, mod};
+                }
+            }
+        }
+    }
     auto* dc = proc.getVokalTuneDocumentController();
     if (dc == nullptr) return {nullptr, nullptr};
     auto* doc = dc->getDocument();
@@ -94,13 +103,14 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
     const auto& pal = lf_.palette();
     auto bounds = getLocalBounds().toFloat().reduced(2.0f);
 
-    const float meterW = 13.0f;
+    const float meterBarW = 13.0f;
+    const float meterColW = 28.0f;
     auto drawMeter = [&](juce::Rectangle<float> area, float db, const char* label, juce::Colour fill) {
         g.setColour(pal.textMuted);
         g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 9.0f, juce::Font::bold)));
-        g.drawText(label, area.removeFromTop(14.0f), juce::Justification::centred);
+        g.drawText(label, area.removeFromTop(14.0f), juce::Justification::centred, false);
 
-        auto track = area.reduced(2.0f, 4.0f);
+        auto track = area.withSizeKeepingCentre(meterBarW, area.getHeight()).reduced(2.0f, 4.0f);
         g.setColour(juce::Colour(0xFF141716));
         g.fillRoundedRectangle(track, 3.0f);
         g.setColour(juce::Colour(0xFF303634));
@@ -115,8 +125,8 @@ void VokalTuneAudioProcessorEditor::CircularPitchDial::paint(juce::Graphics& g) 
         }
     };
 
-    auto leftArea = bounds.removeFromLeft(meterW + 8.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
-    auto rightArea = bounds.removeFromRight(meterW + 8.0f).withSizeKeepingCentre(meterW, bounds.getHeight() * 0.78f);
+    auto leftArea = bounds.removeFromLeft(meterColW).withSizeKeepingCentre(meterColW, bounds.getHeight() * 0.78f);
+    auto rightArea = bounds.removeFromRight(meterColW).withSizeKeepingCentre(meterColW, bounds.getHeight() * 0.78f);
     drawMeter(leftArea, inDb_, "IN", pal.secondary);
     drawMeter(rightArea, outDb_, "OUT", (bypassed_ || correctionOff_) ? pal.secondary : pal.accent);
 
@@ -405,7 +415,7 @@ void VokalTuneAudioProcessorEditor::AraPitchGraphView::paint(juce::Graphics& g) 
     if (!isAraAttached_) {
         g.setColour(juce::Colour(0xFFAEB6B2));
         g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
-        g.drawText("ARA2 Graph Mode — insert on an audio item in REAPER (FX -> VST3: VokalTune)",
+        g.drawText("ARA2 Graph Mode - insert on an audio item in REAPER (FX -> VST3: VokalTune)",
                    area.reduced(24.0f), juce::Justification::centred);
         return;
     }
@@ -545,7 +555,7 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
     setLookAndFeel(&lookAndFeel_);
 
     // Row 1: Top bar
-    brandLabel_.setText("BRAVOUA  ·  VOKALTUNE", juce::dontSendNotification);
+    brandLabel_.setText("BRAVOUA  |  VOKALTUNE", juce::dontSendNotification);
     brandLabel_.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
     brandLabel_.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(brandLabel_);
@@ -604,6 +614,10 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
         const int root = juce::jmax(0, keyBox_.getSelectedItemIndex());
         const int scale = juce::jmax(0, scaleBox_.getSelectedItemIndex());
         vokaltune::params::applyScaleMaskToApvts(processor_.apvts, vokaltune::buildScaleMask(root, scale));
+        statusLine_.setText("Scale: " + vokaltune::params::noteNames()[root] + " " +
+                                vokaltune::params::scaleNames()[scale] +
+                                "  |  Click piano keys to toggle notes",
+                            juce::dontSendNotification);
         if (piano_) piano_->repaint();
     };
     keyBox_.onChange = updateMaskFromCombos;
@@ -851,6 +865,7 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
 
     updateThemeColours();
     updateToggleLabels();
+    processor_.notifyEditorOpened();
     setSize(1060, 648);
     setResizable(true, true);
     setResizeLimits(920, 560, 1520, 880);
@@ -859,6 +874,7 @@ VokalTuneAudioProcessorEditor::VokalTuneAudioProcessorEditor(VokalTuneAudioProce
 
 VokalTuneAudioProcessorEditor::~VokalTuneAudioProcessorEditor() {
     stopTimer();
+    processor_.notifyEditorClosed();
     setLookAndFeel(nullptr);
 }
 
@@ -944,35 +960,52 @@ void VokalTuneAudioProcessorEditor::runAutoKey() {
     auto [src, mod] = findPrimaryAraTargets(processor_);
     juce::ignoreUnused(mod);
     if (src != nullptr) {
+        if (src->isAnalyzing()) {
+            statusLine_.setText("Analyzing vocal clip via ARA2... click Auto Key again shortly.",
+                                juce::dontSendNotification);
+            return;
+        }
         if (auto analysis = src->getAnalysisResult()) {
             if (analysis->detectedKey.valid) {
+                const int root = juce::jlimit(0, 11, analysis->detectedKey.rootNote);
+                const int scale = juce::jlimit(1, 2, analysis->detectedKey.scaleIndex);
+                const int confPct = static_cast<int>(std::lround(juce::jlimit(0.0f, 1.0f, analysis->detectedKey.confidence) * 100.0f));
                 updatingScaleInternally_ = true;
                 if (auto* p = processor_.apvts.getParameter(vokaltune::params::kRootNote)) {
-                    p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(analysis->detectedKey.rootNote)));
+                    p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(root)));
                 }
                 if (auto* p = processor_.apvts.getParameter(vokaltune::params::kScaleIndex)) {
-                    p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(analysis->detectedKey.scaleIndex)));
+                    p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(scale)));
                 }
+                keyBox_.setSelectedItemIndex(root, juce::dontSendNotification);
+                scaleBox_.setSelectedItemIndex(scale, juce::dontSendNotification);
                 vokaltune::params::applyScaleMaskToApvts(
                     processor_.apvts,
-                    vokaltune::buildScaleMask(analysis->detectedKey.rootNote, analysis->detectedKey.scaleIndex));
+                    vokaltune::buildScaleMask(root, scale));
                 updatingScaleInternally_ = false;
+                processor_.syncParametersToAra(true);
                 statusLine_.setText("Auto Key detected: " +
-                                        vokaltune::params::noteNames()[analysis->detectedKey.rootNote] + " " +
-                                        vokaltune::params::scaleNames()[analysis->detectedKey.scaleIndex],
+                                        vokaltune::params::noteNames()[root] + " " +
+                                        vokaltune::params::scaleNames()[scale] +
+                                        " (" + juce::String(confPct) + "%)",
                                     juce::dontSendNotification);
                 piano_->repaint();
                 return;
             }
         }
+        if (auto* dc = processor_.getVokalTuneDocumentController()) {
+            dc->startAnalysisIfNeeded(src, true);
+            statusLine_.setText("Re-analyzing vocal clip via ARA2... click Auto Key again shortly.",
+                                juce::dontSendNotification);
+            return;
+        }
     }
 #endif
-    statusLine_.setText("Auto Key uses ARA2 clip analysis — insert on an audio item in REAPER or set Key/Scale manually.",
+    statusLine_.setText("Auto Key uses ARA2 clip analysis - insert on an audio item in REAPER or set Key/Scale manually.",
                         juce::dontSendNotification);
 }
 
 void VokalTuneAudioProcessorEditor::timerCallback() {
-    processor_.syncParametersToAra();
     updateToggleLabels();
 
     const auto& tel = processor_.getActiveTelemetry();

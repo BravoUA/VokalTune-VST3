@@ -98,6 +98,11 @@ target_compile_definitions(VokalTune
         JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
+target_compile_options(VokalTune
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/utf-8>
+)
+
 target_link_libraries(VokalTune
     PRIVATE
         juce::juce_audio_basics

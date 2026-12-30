@@ -88,13 +88,14 @@ VokalTuneAudioProcessor::~VokalTuneAudioProcessor() {
 }
 
 void VokalTuneAudioProcessor::parameterChanged(const juce::String&, float) {
-    syncParametersToAra();
+    const bool fromEditorOrUser = !isPlaybackOnly() || activeEditorCount_.load(std::memory_order_relaxed) > 0;
+    syncParametersToAra(fromEditorOrUser);
 }
 
 void VokalTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     realtimeEngine_.prepare(sampleRate, juce::jmax(1, getTotalNumOutputChannels()));
     setLatencySamples(realtimeEngine_.latencySamples());
-    syncParametersToAra();
+    syncParametersToAra(false);
 
 #if JucePlugin_Enable_ARA
     prepareToPlayForARA(sampleRate, samplesPerBlock, getMainBusNumOutputChannels(), getProcessingPrecision());
@@ -152,7 +153,10 @@ void VokalTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
 #if JucePlugin_Enable_ARA
     if (auto* dc = getVokalTuneDocumentController()) {
-        dc->sharedParams.store(snapshot);
+        // Never overwrite editor-owned ARA2 parameters from a PlaybackRenderer processBlock!
+        if (!dc->hasAnyParams.load(std::memory_order_acquire)) {
+            dc->updateSharedParams(snapshot, false);
+        }
     }
     const auto rtMode = isNonRealtime() ? juce::AudioProcessor::Realtime::no
                                         : juce::AudioProcessor::Realtime::yes;
@@ -166,7 +170,7 @@ void VokalTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         juce::jmin(buffer.getNumChannels(), juce::jmax(1, totalOut)),
         buffer.getNumSamples(),
         snapshot,
-        &localTelemetry_);
+        &getActiveTelemetry());
 }
 
 bool VokalTuneAudioProcessor::hasAraBinding() const noexcept {
@@ -175,6 +179,23 @@ bool VokalTuneAudioProcessor::hasAraBinding() const noexcept {
 #else
     return false;
 #endif
+}
+
+bool VokalTuneAudioProcessor::isPlaybackOnly() const noexcept {
+#if JucePlugin_Enable_ARA
+    return isPlaybackRenderer() && !isEditorView() && !isEditorRenderer();
+#else
+    return false;
+#endif
+}
+
+void VokalTuneAudioProcessor::notifyEditorOpened() noexcept {
+    activeEditorCount_.fetch_add(1, std::memory_order_relaxed);
+    syncParametersToAra(true);
+}
+
+void VokalTuneAudioProcessor::notifyEditorClosed() noexcept {
+    activeEditorCount_.fetch_sub(1, std::memory_order_relaxed);
 }
 
 #if JucePlugin_Enable_ARA
@@ -199,11 +220,14 @@ vokaltune::AtomicTelemetry& VokalTuneAudioProcessor::getActiveTelemetry() noexce
     return localTelemetry_;
 }
 
-void VokalTuneAudioProcessor::syncParametersToAra() noexcept {
+void VokalTuneAudioProcessor::syncParametersToAra(bool fromEditorOrUser) noexcept {
 #if JucePlugin_Enable_ARA
     if (auto* dc = getVokalTuneDocumentController()) {
-        dc->sharedParams.store(vokaltune::params::readSnapshot(apvts));
+        const bool authoritative = fromEditorOrUser && (!isPlaybackOnly() || activeEditorCount_.load(std::memory_order_relaxed) > 0);
+        dc->updateSharedParams(vokaltune::params::readSnapshot(apvts), authoritative);
     }
+#else
+    juce::ignoreUnused(fromEditorOrUser);
 #endif
 }
 
@@ -241,7 +265,7 @@ void VokalTuneAudioProcessor::applyFactoryPreset(int index) {
         setParamDenorm(apvts, vokaltune::params::kScaleIndex, 0.0f);
         vokaltune::params::applyScaleMaskToApvts(apvts, 0x0FFFu);
     }
-    syncParametersToAra();
+    syncParametersToAra(!isPlaybackOnly() || activeEditorCount_.load(std::memory_order_relaxed) > 0);
 }
 
 void VokalTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
@@ -255,7 +279,7 @@ void VokalTuneAudioProcessor::setStateInformation(const void* data, int sizeInBy
     if (auto xml = getXmlFromBinary(data, sizeInBytes)) {
         if (xml->hasTagName(apvts.state.getType())) {
             apvts.replaceState(juce::ValueTree::fromXml(*xml));
-            syncParametersToAra();
+            syncParametersToAra(!isPlaybackOnly() || activeEditorCount_.load(std::memory_order_relaxed) > 0);
         }
     }
 }
