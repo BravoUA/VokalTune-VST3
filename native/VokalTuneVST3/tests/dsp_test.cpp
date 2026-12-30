@@ -463,16 +463,190 @@ int main() {
     runTone(440.0, 16, wtParams);
     assert(std::fabs(telemetry.appliedSemitones.load()) < 0.02f);
 
+    // 17. Weak/missing fundamental (SWIPE' harmonic vs inter-harmonic check prevents octave-UP error)
+    std::vector<float> weakFund(2048);
+    for (int i = 0; i < 2048; ++i) {
+        const double t = static_cast<double>(i) / sr;
+        weakFund[static_cast<size_t>(i)] = static_cast<float>(
+            0.08 * std::sin(kTwoPi * 220.0 * t) +
+            0.85 * std::sin(kTwoPi * 440.0 * t) +
+            0.55 * std::sin(kTwoPi * 660.0 * t) +
+            0.40 * std::sin(kTwoPi * 880.0 * t));
+    }
+    const PitchEstimate estWeak = det.estimate(weakFund.data(), 2048, 92.0f, 740.0f);
+    assert(estWeak.voiced);
+    assert(std::fabs(centsDiff(estWeak.freqHz, 220.0f)) < 3.0f);
+
+    // 18. Melodyne 5-style vibrato-safe note blob + perceptual pitch center with -2.5 st scoop & -1.5 st release
+    const int vibNoteLen = static_cast<int>(sr * 0.55);
+    std::vector<float> scoopedVib(static_cast<size_t>(vibNoteLen), 0.0f);
+    double svPhase = 0.0;
+    for (int i = 0; i < vibNoteLen; ++i) {
+        const double frac = static_cast<double>(i) / static_cast<double>(vibNoteLen);
+        const double t = static_cast<double>(i) / sr;
+        double midiOffset = 0.72 * std::sin(kTwoPi * 5.5 * t); // expressive +/-72 cent vibrato
+        double env = 1.0;
+        if (frac < 0.08) {
+            const double u = frac / 0.08;
+            midiOffset += -2.5 * (1.0 - u);
+            env = 0.35 + 0.65 * u;
+        } else if (frac > 0.90) {
+            const double u = (frac - 0.90) / 0.10;
+            midiOffset += -1.5 * u;
+            env = 1.0 - 0.65 * u;
+        }
+        const double fHz = 440.0 * std::pow(2.0, midiOffset / 12.0);
+        svPhase += kTwoPi * fHz / sr;
+        scoopedVib[static_cast<size_t>(i)] = static_cast<float>(0.5 * env * std::sin(svPhase));
+    }
+    const auto vibAnalysis = analyzeMonoBufferOffline(
+        scoopedVib.data(), static_cast<int64_t>(scoopedVib.size()), sr, VocalRange::AltoTenor, -48.0f, 440.0f);
+    assert(vibAnalysis.notes.size() == 1);
+    assert(vibAnalysis.notes[0].nearestMidi == 69); // A4
+    assert(std::fabs(vibAnalysis.notes[0].averageMidi - 69.0f) < 0.15f);
+    assert(vibAnalysis.notes[0].vibratoDepthCents > 35.0f);
+
+    // 19. Bright belting vowel (strong 3.5 kHz presence + vocal body) must stay voiced, not bypassed as sibilant
+    sibDet.reset();
+    float brightVowelAvg = 0.0f;
+    int bvCnt = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const double t = static_cast<double>(i) / sr;
+        const float s = static_cast<float>(
+            0.35 * std::sin(kTwoPi * 261.63 * t) +
+            0.25 * std::sin(kTwoPi * 523.25 * t) +
+            0.26 * std::sin(kTwoPi * 3401.19 * t));
+        const float bp = sibDet.processSample(s, true, 1.0f);
+        if (i >= 1500) { brightVowelAvg += bp; ++bvCnt; }
+    }
+    brightVowelAvg /= static_cast<float>(std::max(1, bvCnt));
+    assert(brightVowelAvg < 0.25f);
+
+    // 20. Harmonic minor cadence Auto Key (D Minor with C# leading tone)
+    const std::vector<float> dHarmMin = {62, 65, 69, 62, 67, 70, 69, 61, 62, 69, 65, 62};
+    const auto kHarm = detectKeyFromMidiSamples(dHarmMin);
+    assert(kHarm.valid && kHarm.rootNote == 2 && kHarm.scaleIndex == 2);
+
+    // 21. HQ Analysis Mode (128-sample hop) stability & accuracy
+    engine.reset();
+    TunerParamsSnapshot hqParams = wtParams;
+    hqParams.qualityModeHq = true;
+    hqParams.retuneSpeedMs = 0.1f;
+    hqParams.correctionEnabled = true;
+    hqParams.correctionPercent = 100.0f;
+    runTone(448.0, 24, hqParams);
+    assert(telemetry.signalDetected.load());
+    assert(telemetry.targetMidiNote.load() == 69);
+    assert(telemetry.appliedSemitones.load() < -0.25f);
+
+    // 22. Offline ARA2 sibilant head tagging ("sss" -> A4 vowel)
+    std::vector<float> sssA4(static_cast<size_t>(sr * 0.45), 0.0f);
+    double sibPrev = 0.0;
+    uint32_t sibSeed = 0x55AA1234u;
+    for (size_t i = 0; i < sssA4.size(); ++i) {
+        if (i < static_cast<size_t>(sr * 0.12)) {
+            sibSeed = sibSeed * 1664525u + 1013904223u;
+            const double wn = static_cast<double>(sibSeed >> 8) / 8388608.0 - 1.0;
+            sssA4[i] = static_cast<float>(0.32 * (wn - 0.88 * sibPrev));
+            sibPrev = wn;
+        } else {
+            const double t = static_cast<double>(i) / sr;
+            sssA4[i] = static_cast<float>(0.45 * std::sin(kTwoPi * 440.0 * t));
+        }
+    }
+    const auto sibAnalysis = analyzeMonoBufferOffline(
+        sssA4.data(), static_cast<int64_t>(sssA4.size()), sr, VocalRange::AltoTenor, -48.0f, 440.0f);
+    assert(!sibAnalysis.notes.empty());
+    assert(sibAnalysis.notes[0].nearestMidi == 69);
+    assert(sibAnalysis.notes[0].sibilantHeadSamples > 0);
+
+    // 23. Female high notes (G5-C6) on default Alto/Tenor range must NOT drop an octave
+    const double femFreqs[4] = {783.991, 880.0, 987.767, 1046.502};
+    const int femMidis[4] = {79, 81, 83, 84};
+    float femMinHz = 0.0f, femMaxHz = 0.0f;
+    getRangeBoundsHz(VocalRange::AltoTenor, femMinHz, femMaxHz);
+    for (int fIdx = 0; fIdx < 4; ++fIdx) {
+        std::vector<float> fBuf(2048);
+        for (int i = 0; i < 2048; ++i) {
+            const double t = static_cast<double>(i) / sr;
+            fBuf[static_cast<size_t>(i)] = static_cast<float>(
+                0.5 * std::sin(kTwoPi * femFreqs[fIdx] * t) +
+                0.2 * std::sin(kTwoPi * 2.0 * femFreqs[fIdx] * t));
+        }
+        const PitchEstimate fe = det.estimate(fBuf.data(), 2048, femMinHz, femMaxHz);
+        assert(fe.voiced);
+        assert(std::fabs(freqToMidi(fe.freqHz) - static_cast<float>(femMidis[fIdx])) < 0.15f);
+    }
+
+    // 24. Fast onset & note-switch latency on 150 ms legato vocal notes (C4 -> E4 -> G4 -> A4)
+    engine.reset();
+    TunerParamsSnapshot fastParams;
+    fastParams.inputType = static_cast<int>(VocalRange::AltoTenor);
+    fastParams.noteMask = 0x0FFFu;
+    fastParams.inputGateDb = defaults::kInputGateDb;
+    fastParams.retuneSpeedMs = 15.0f;
+    fastParams.noteTransitionMs = 30.0f;
+    fastParams.formantPreserve = false;
+    const int rapidMidis[4] = {60, 64, 67, 69};
+    const int nRapid = static_cast<int>(sr * 0.15);
+    double rPh = 0.0;
+    int firstDetSample = -1;
+    int hitCnt = 0, totalCnt = 0;
+    for (int n = 0; n < 4; ++n) {
+        for (int off = 0; off < nRapid; off += 64) {
+            const int len = std::min(64, nRapid - off);
+            for (int i = 0; i < len; ++i) {
+                const float s = static_cast<float>(0.42 * (std::sin(rPh) + 0.45 * std::sin(2.0 * rPh)));
+                left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = s;
+                rPh += kTwoPi * midiToFreq(static_cast<float>(rapidMidis[n])) / sr;
+            }
+            float* fPtrs[2] = {left.data(), right.data()};
+            engine.processBlock(fPtrs, 2, len, fastParams, &telemetry);
+            const int curSample = n * nRapid + off + len / 2;
+            ++totalCnt;
+            if (telemetry.signalDetected.load()) {
+                if (firstDetSample < 0) firstDetSample = curSample;
+                if (std::fabs(telemetry.detectedMidi.load() - static_cast<float>(rapidMidis[n])) < 0.55f) ++hitCnt;
+            }
+        }
+    }
+    const double onsetMs = firstDetSample * 1000.0 / sr;
+    const double rapidAccPct = 100.0 * hitCnt / std::max(1, totalCnt);
+    assert(firstDetSample >= 0 && onsetMs < 25.0);
+    assert(rapidAccPct > 80.0);
+
+    // 25. Quiet dry pre-compressor vocal (-32 dB RMS) triggers cleanly with default gate (-48 dB)
+    engine.reset();
+    double qPh = 0.0;
+    for (int b = 0; b < 12; ++b) {
+        for (int i = 0; i < blockSize; ++i) {
+            const float s = static_cast<float>(0.035 * std::sin(qPh));
+            left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = s;
+            qPh += kTwoPi * 329.628 / sr;
+        }
+        float* qPtrs[2] = {left.data(), right.data()};
+        engine.processBlock(qPtrs, 2, blockSize, fastParams, &telemetry);
+    }
+    assert(telemetry.signalDetected.load());
+    assert(telemetry.targetMidiNote.load() == 64);
+
     std::cout << "All VokalTune DSP tests passed (448=" << est448.freqHz
               << " Hz, low82=" << estLow.freqHz
               << " Hz, harm220=" << estHarm.freqHz
+              << " Hz, weak220=" << estWeak.freqHz
               << " Hz, shifted=" << shiftedEst.freqHz
               << " Hz, unityErr=" << maxUnityErr
               << ", cepUnity=" << maxCepUnityErr
-              << ", sib=" << sibMaxStart << "/" << vowelAvg
+              << ", sib=" << sibMaxStart << "/" << vowelAvg << "/bv=" << brightVowelAvg
               << ", notes=" << analysis.notes.size()
+              << ", vibNotes=" << vibAnalysis.notes.size()
+              << " center=" << vibAnalysis.notes[0].averageMidi
+              << " vibC=" << vibAnalysis.notes[0].vibratoDepthCents
+              << " sibHead=" << sibAnalysis.notes[0].sibilantHeadSamples
               << ", viterbiNotes=" << viterbiRes.notes.size()
               << ", halfShift=" << halfShift
-              << ", glideShift=" << glideShift << ").\n";
+              << ", glideShift=" << glideShift
+              << ", onsetMs=" << onsetMs
+              << ", rapidAcc=" << rapidAccPct << "%).\n";
     return 0;
 }

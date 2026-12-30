@@ -55,15 +55,15 @@ inline StudioPalette makeLightPalette() noexcept {
         juce::Colour(0xFFD1CDC2), // faceplateBottom
         juce::Colour(0xFFE6E2DA), // barBg
         juce::Colour(0xFF1A1E1D), // recessedBg (OLED stays matte dark)
-        juce::Colour(0xFFC2BDB2), // border
-        juce::Colour(0xFFAFA99C), // borderStrong
-        juce::Colour(0xFF242826), // text
-        juce::Colour(0xFF565C59), // textMuted
-        juce::Colour(0xFF4E6E64), // accent (Nordic pine-teal)
-        juce::Colour(0xFF3F5B52), // accentHover
-        juce::Colour(0xFFF4F2EC), // accentTextOn
+        juce::Colour(0xFFB5B0A3), // border
+        juce::Colour(0xFF9C9688), // borderStrong
+        juce::Colour(0xFF1E2220), // text (deep charcoal for crisp contrast)
+        juce::Colour(0xFF474D4A), // textMuted (high contrast on warm stone)
+        juce::Colour(0xFF3F6156), // accent (deep Nordic pine-teal)
+        juce::Colour(0xFF324F46), // accentHover
+        juce::Colour(0xFFF6F4EE), // accentTextOn
         juce::Colour(0xFFE3EBE8), // accentSoft
-        juce::Colour(0xFF8F6D46), // secondary (muted ochre)
+        juce::Colour(0xFF7E5D38), // secondary (rich muted ochre)
         juce::Colour(0xFFEFE8DD), // secondarySoft
         juce::Colour(0xFF3B413E), // knobOuter (anodized dark cap on stone plate)
         juce::Colour(0xFF2A2F2D), // knobInner
@@ -80,22 +80,40 @@ public:
     void setDarkMode(bool dark) {
         isDark_ = dark;
         palette_ = dark ? makeDarkPalette() : makeLightPalette();
+        setColourScheme(dark ? getDarkColourScheme() : getLightColourScheme());
 
-        setColour(juce::ComboBox::backgroundColourId, dark ? palette_.recessedBg : juce::Colour(0xFFF2F0EB));
+        const juce::Colour controlBg = dark ? juce::Colour(0xFF232826) : juce::Colour(0xFFF5F3EE);
+        const juce::Colour menuBg = dark ? juce::Colour(0xFF1D2120) : juce::Colour(0xFFF5F3EE);
+
+        setColour(juce::ComboBox::backgroundColourId, dark ? palette_.recessedBg : controlBg);
         setColour(juce::ComboBox::textColourId, palette_.text);
         setColour(juce::ComboBox::outlineColourId, palette_.border);
+        setColour(juce::ComboBox::focusedOutlineColourId, palette_.accent);
         setColour(juce::ComboBox::arrowColourId, palette_.textMuted);
+        setColour(juce::ComboBox::buttonColourId, dark ? palette_.recessedBg : controlBg);
 
-        setColour(juce::PopupMenu::backgroundColourId, dark ? juce::Colour(0xFF1D2120) : juce::Colour(0xFFF2F0EB));
+        setColour(juce::PopupMenu::backgroundColourId, menuBg);
         setColour(juce::PopupMenu::textColourId, palette_.text);
+        setColour(juce::PopupMenu::headerTextColourId, palette_.textMuted);
         setColour(juce::PopupMenu::highlightedBackgroundColourId, palette_.accent);
         setColour(juce::PopupMenu::highlightedTextColourId, palette_.accentTextOn);
 
-        setColour(juce::TextButton::buttonColourId, dark ? juce::Colour(0xFF232826) : juce::Colour(0xFFF2F0EB));
+        setColour(juce::TextButton::buttonColourId, controlBg);
         setColour(juce::TextButton::buttonOnColourId, palette_.accent);
         setColour(juce::TextButton::textColourOffId, palette_.text);
         setColour(juce::TextButton::textColourOnId, palette_.accentTextOn);
+
         setColour(juce::Label::textColourId, palette_.text);
+        setColour(juce::Label::textWhenEditingColourId, palette_.text);
+        setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
+
+        setColour(juce::TextEditor::textColourId, palette_.text);
+        setColour(juce::TextEditor::backgroundColourId, controlBg);
+        setColour(juce::TextEditor::outlineColourId, palette_.border);
+
+        setColour(juce::Slider::textBoxTextColourId, palette_.text);
+        setColour(juce::Slider::textBoxBackgroundColourId, controlBg);
+        setColour(juce::Slider::textBoxOutlineColourId, palette_.border);
     }
 
     bool isDark() const noexcept { return isDark_; }
@@ -170,7 +188,7 @@ public:
         auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
         auto fill = backgroundColour;
         if (shouldDrawButtonAsDown) fill = fill.darker(0.12f);
-        else if (shouldDrawButtonAsHighlighted) fill = fill.brighter(isDark_ ? 0.08f : -0.04f);
+        else if (shouldDrawButtonAsHighlighted) fill = isDark_ ? fill.brighter(0.08f) : fill.darker(0.06f);
 
         g.setColour(fill);
         g.fillRoundedRectangle(bounds, 5.0f);

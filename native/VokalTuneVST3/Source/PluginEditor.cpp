@@ -469,6 +469,22 @@ void VokalTuneAudioProcessorEditor::AraPitchGraphView::paint(juce::Graphics& g) 
         const float cy = midiToY(n.averageMidi + offset);
         const bool edited = std::fabs(offset) >= 0.05f;
 
+        if (n.sibilantHeadSamples > 0) {
+            const float sx0 = sampleToX(std::max<int64_t>(0, n.startSample - n.sibilantHeadSamples));
+            if (x0 - sx0 > 3.0f) {
+                juce::Rectangle<float> sibBox(sx0, cy - rowH * 0.36f, x0 - sx0, rowH * 0.72f);
+                g.setColour(juce::Colour(0x3898A19C));
+                g.fillRoundedRectangle(sibBox, 3.0f);
+                g.saveState();
+                g.reduceClipRegion(sibBox.toNearestInt());
+                g.setColour(juce::Colour(0x66AEB6B2));
+                for (float hx = sibBox.getX() - sibBox.getHeight(); hx < sibBox.getRight() + 4.0f; hx += 5.0f) {
+                    g.drawLine(hx, sibBox.getBottom(), hx + sibBox.getHeight(), sibBox.getY(), 0.9f);
+                }
+                g.restoreState();
+            }
+        }
+
         juce::Rectangle<float> blob(x0, cy - rowH * 0.42f, std::max(6.0f, x1 - x0), rowH * 0.84f);
         g.setColour(edited ? juce::Colour(0xCC9EBFAF) : juce::Colour(0xAA6A8D81));
         g.fillRoundedRectangle(blob, 4.0f);
@@ -879,7 +895,11 @@ VokalTuneAudioProcessorEditor::~VokalTuneAudioProcessorEditor() {
 }
 
 void VokalTuneAudioProcessorEditor::updateThemeColours() {
+    const bool dark = lookAndFeel_.isDark();
     const auto& pal = lookAndFeel_.palette();
+    const juce::Colour controlBg = dark ? juce::Colour(0xFF232826) : juce::Colour(0xFFF5F3EE);
+    const juce::Colour readoutBg = dark ? juce::Colour(0xFF141716) : juce::Colour(0xFFF5F3EE);
+
     brandLabel_.setColour(juce::Label::textColourId, pal.text);
     modeBadge_.setColour(juce::Label::textColourId, processor_.hasAraBinding() ? pal.accent : pal.textMuted);
     statusLine_.setColour(juce::Label::textColourId, pal.textMuted);
@@ -888,21 +908,51 @@ void VokalTuneAudioProcessorEditor::updateThemeColours() {
     correctionLabel_.setColour(juce::Label::textColourId, pal.textMuted);
     formantModeLabel_.setColour(juce::Label::textColourId, pal.textMuted);
 
-    vibratoReadout_.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF141716));
-    vibratoReadout_.setColour(juce::Label::outlineColourId, pal.border);
-    vibratoReadout_.setColour(juce::Label::textColourId, juce::Colour(0xFFE4E7E5));
-    correctionReadout_.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF141716));
-    correctionReadout_.setColour(juce::Label::outlineColourId, pal.border);
-    correctionReadout_.setColour(juce::Label::textColourId, juce::Colour(0xFFE4E7E5));
+    auto styleReadout = [&](juce::Label& lbl) {
+        lbl.setColour(juce::Label::backgroundColourId, readoutBg);
+        lbl.setColour(juce::Label::outlineColourId, pal.border);
+        lbl.setColour(juce::Label::textColourId, pal.text);
+    };
+    styleReadout(vibratoReadout_);
+    styleReadout(correctionReadout_);
 
     vibratoSlider_.setColour(juce::Slider::backgroundColourId, pal.knobTrack);
     vibratoSlider_.setColour(juce::Slider::trackColourId, pal.accent);
-    vibratoSlider_.setColour(juce::Slider::thumbColourId, juce::Colour(0xFFE4E7E5));
+    vibratoSlider_.setColour(juce::Slider::thumbColourId, dark ? juce::Colour(0xFFE4E7E5) : pal.accent);
 
-    presetBox_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xFF141716));
-    presetBox_.setColour(juce::ComboBox::textColourId, juce::Colour(0xFF9EBFAF));
-    presetBox_.setColour(juce::ComboBox::outlineColourId, juce::Colour(0xFF323936));
-    lookAndFeelChanged();
+    auto styleButton = [&](juce::TextButton& btn) {
+        btn.setColour(juce::TextButton::buttonColourId, controlBg);
+        btn.setColour(juce::TextButton::buttonOnColourId, pal.accent);
+        btn.setColour(juce::TextButton::textColourOffId, pal.text);
+        btn.setColour(juce::TextButton::textColourOnId, pal.accentTextOn);
+    };
+    for (juce::TextButton* btn : {
+             &qualityButton_, &midiTargetButton_, &themeButton_, &bypassButton_,
+             &autoKeyButton_, &autoModeButton_, &graphModeButton_, &linkButton_,
+             &vibratoOnButton_, &correctionOnButton_, &formantModeButton_,
+             &resetAraEditsButton_, &harmonyButton_
+         }) {
+        styleButton(*btn);
+    }
+
+    auto styleCombo = [&](juce::ComboBox& box) {
+        box.setColour(juce::ComboBox::backgroundColourId, dark ? pal.recessedBg : controlBg);
+        box.setColour(juce::ComboBox::textColourId, pal.text);
+        box.setColour(juce::ComboBox::outlineColourId, pal.border);
+        box.setColour(juce::ComboBox::focusedOutlineColourId, pal.accent);
+        box.setColour(juce::ComboBox::arrowColourId, pal.textMuted);
+        box.lookAndFeelChanged();
+    };
+    for (juce::ComboBox* box : {&keyBox_, &scaleBox_, &rangeBox_, &harmonyV1Box_, &harmonyV2Box_, &presetBox_}) {
+        styleCombo(*box);
+    }
+    presetBox_.setColour(juce::ComboBox::backgroundColourId, dark ? juce::Colour(0xFF141716) : juce::Colour(0xFFF5F3EE));
+    presetBox_.setColour(juce::ComboBox::textColourId, dark ? juce::Colour(0xFF9EBFAF) : pal.accent);
+    presetBox_.setColour(juce::ComboBox::outlineColourId, pal.borderStrong);
+    presetBox_.lookAndFeelChanged();
+
+    sendLookAndFeelChange();
+    repaint();
 }
 
 void VokalTuneAudioProcessorEditor::updateToggleLabels() {
